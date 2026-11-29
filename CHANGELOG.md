@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.4.0
+
+主题：给 Agent 用时更准、更省 token。
+
+### 新增
+- **classify**：`-o FILE` 把完整结果写入文件，标准输出改为一行精简摘要（新增 `--format brief`）：
+  只留路由字段，逐页明细压成 `page_runs`（如 `1-160 text; 161 blank; 162-186 scan`），`figure_pages` 压成页段串。
+  9 页混排样本的终端输出从约 4.6 KB 降到约 0.36 KB，页数越多差距越大。下游（`mineru_cloud.py`、`add_frontmatter.py`）照常读文件。
+- **qa_check**：问题按错词合并输出（次数 + 前 N 个行号 + 一处上下文，`--max-lines` 调整），按 禁用串 → fix → review 排序。
+  全角数字这类逐字命中的规则不再刷屏；数字比对与条文断点列表同样计数压缩。
+
+### 修复
+- **qa_check**：fix 级规则 `[己巳]经 → 已经` 会把"自己经常""知己经验"改成"自已经常"；`士建 → 土建` 会把"人士建议""博士建立"改错。
+  现加上下文限制，并补充回归测试。`--fix` 是自动改正文的，宁漏勿错。
+
+### 兼容性
+- `qa_check.py --json`：新增 `issue_count`、`issue_groups`；逐条明细 `issues` 改为需加 `--full` 才输出。
+- classify 不加 `-o` 时输出与 v0.3 完全相同。
+
+### 其他
+- Agent skill 重写：新增"省 token 守则"（不读整本 Markdown / 完整 JSON，`grep -n` 定位，只核对被点名的页），质检步骤固定为 清洗 → 检查 → 比数字 → 修正。
+- CI：同分支新提交取消旧运行；单任务 15 分钟超时。
+
 ## v0.3.1
 
 来自 macOS 实机部署时的发现。

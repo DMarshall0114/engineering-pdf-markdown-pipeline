@@ -61,9 +61,13 @@ BUILTIN_RULES: list[Rule] = [
     Rule("通凤", "通风", "fix", "凤/风 形近"),
     Rule("排凤", "排风", "fix", "凤/风 形近"),
     Rule("凤机", "风机", "fix", "凤/风 形近"),
-    Rule("士建", "土建", "fix", "士/土 形近"),
+    # "人士建议""博士建立""战士建功"里的"士建"是正确的，只在工程语境下替换
+    Rule("(?<![人博护战卫勇义烈名贤绅男女道居教壮谋策骑硕学院将兵])士建(?![议立功言国])", "土建", "fix",
+         "士/土 形近"),
     Rule("隧遒", "隧道", "fix", "遒/道 形近"),
-    Rule("[己巳]经", "已经", "fix", "己/巳/已 形近"),
+    # "自己经常""知己经验""利己经营"里的"己经"是正确的
+    Rule("巳经", "已经", "fix", "巳/已 形近"),
+    Rule("(?<![自知利异克舍损])己经", "已经", "fix", "己/已 形近"),
     Rule("第[lI|][章节条]", None, "review", "字母 l/I 误识为数字 1"),
     Rule(r"\d[Oo]\d|[Oo]\d{2,}", None, "review", "字母 O 混入数字"),
     Rule("[０-９]", None, "review", "全角数字，入库前建议统一为半角"),
@@ -108,6 +112,32 @@ def scan(text: str, rules: list[Rule], context: int = 8) -> list[dict]:
                     "level": rule.level, "note": rule.note, "context": line[s:e],
                 })
     return sorted(hits, key=lambda h: h["line"])
+
+
+def group_issues(issues: list[dict], max_lines: int = 10) -> list[dict]:
+    """同一错词合并为一条：次数 + 前若干行号 + 首个上下文。全角数字这类逐字命中的规则一页能出上百条，
+    逐条列出既淹没真正的问题，也白白消耗阅读者（人或 Agent）的注意力。"""
+    groups: dict[tuple, dict] = {}
+    for h in issues:
+        key = (h["level"], h["match"], h["suggest"], h["note"])
+        g = groups.get(key)
+        if g is None:
+            g = groups[key] = {"level": h["level"], "match": h["match"], "suggest": h["suggest"],
+                               "note": h["note"], "count": 0, "lines": [], "context": h["context"]}
+        g["count"] += 1
+        if len(g["lines"]) < max_lines and h["line"] not in g["lines"]:
+            g["lines"].append(h["line"])
+    order = {"forbid": 0, "fix": 1, "review": 2}
+    return sorted(groups.values(), key=lambda g: (order.get(g["level"], 9), -g["count"], g["lines"][0]))
+
+
+def _fmt_counted(items: list[str], limit: int) -> str:
+    """["3", "3", "5"] -> "3×2, 5"，最多 limit 项。"""
+    c = Counter(items)
+    keys = sorted(c, key=_num_key)
+    parts = [f"{k}×{c[k]}" if c[k] > 1 else k for k in keys[:limit]]
+    more = f" …另 {len(keys) - limit} 种" if len(keys) > limit else ""
+    return ", ".join(parts) + more
 
 
 def apply_fixes(text: str, rules: list[Rule]) -> tuple[str, int]:
@@ -216,7 +246,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--forbid", action="append", default=[], metavar="TEXT",
                     help="不得出现的已知错误写法（字面匹配，可重复）")
     ap.add_argument("--clauses", action="store_true", help="检查 x.y.z 条文编号是否连续")
-    ap.add_argument("--json", action="store_true", help="以 JSON 输出报告")
+    ap.add_argument("--json", action="store_true", help="以 JSON 输出报告（问题按错词合并，见 issue_groups）")
+    ap.add_argument("--full", action="store_true", help="JSON 中附带逐条问题明细 issues（默认省略，体积大）")
+    ap.add_argument("--max-lines", type=int, default=10, metavar="N", help="每类问题最多列出的行号数（默认 10）")
     ap.add_argument("--strict", action="store_true", help="发现问题时以退出码 4 结束")
     args = ap.parse_args(argv)
     ensure_utf8_stdio()
@@ -230,7 +262,11 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     issues = scan(text, rules) + scan_forbidden(text, args.forbid)
-    report: dict = {"stats": text_stats(text), "issues": sorted(issues, key=lambda h: h["line"])}
+    issues.sort(key=lambda h: h["line"])
+    report: dict = {"stats": text_stats(text), "issue_count": len(issues),
+                    "issue_groups": group_issues(issues, args.max_lines)}
+    if args.full:
+        report["issues"] = issues
     if args.clauses:
         report["clauses"] = check_clauses(text)
     if ref is not None:
@@ -252,28 +288,35 @@ def main(argv: list[str] | None = None) -> int:
         st = report["stats"]
         print(f"字节 {st['utf8_bytes']:,} | 字符 {st['chars']:,} | 汉字 {st['chinese_chars']:,} | 行 {st['lines']:,}",
               file=out)
-        for h in report["issues"]:
-            tip = f" → {h['suggest']}" if h["suggest"] else ""
-            print(f"  [{h['level']}] L{h['line']}: 「{h['match']}」{tip}  ({h['note']})  …{h['context']}…", file=out)
+        if report["issue_count"]:
+            print(f"问题 {report['issue_count']} 处 / {len(report['issue_groups'])} 类", file=out)
+        for g in report["issue_groups"]:
+            tip = f" → {g['suggest']}" if g["suggest"] else ""
+            lines = ",".join(f"L{n}" for n in g["lines"]) + ("…" if g["count"] > len(g["lines"]) else "")
+            print(f"  [{g['level']}] 「{g['match']}」{tip} ×{g['count']}  ({g['note']})  {lines}  …{g['context']}…",
+                  file=out)
         if "numbers" in report:
             nb = report["numbers"]
             print(f"数字比对：本文 {nb['numbers_in_text']} 个 / 参照 {nb['numbers_in_reference']} 个", file=out)
             if nb["missing_vs_reference"]:
-                print(f"  缺失：{nb['missing_vs_reference'][:50]}", file=out)
+                print(f"  缺失 {len(nb['missing_vs_reference'])}：{_fmt_counted(nb['missing_vs_reference'], 40)}",
+                      file=out)
             if nb["extra_vs_reference"]:
-                print(f"  多出：{nb['extra_vs_reference'][:50]}", file=out)
+                print(f"  多出 {len(nb['extra_vs_reference'])}：{_fmt_counted(nb['extra_vs_reference'], 40)}",
+                      file=out)
         if "clauses" in report:
             cl = report["clauses"]
             print(f"条文编号：{cl['clauses']} 条（{cl['first']} → {cl['last']}）", file=out)
             for key, label in (("gaps", "跳号"), ("duplicates", "重号"), ("out_of_order", "乱序")):
                 if cl[key]:
-                    print(f"  {label} {len(cl[key])} 处：{cl[key][:30]}", file=out)
+                    more = f" …另 {len(cl[key]) - 30} 处" if len(cl[key]) > 30 else ""
+                    print(f"  {label} {len(cl[key])} 处：{', '.join(cl[key][:30])}{more}", file=out)
         if "fixed" in report:
             print(f"已自动修正 {report['fixed']} 处", file=out)
 
     clause_problems = "clauses" in report and any(
         report["clauses"][k] for k in ("gaps", "duplicates", "out_of_order"))
-    problems = bool(report["issues"]) or clause_problems or bool(
+    problems = bool(report["issue_count"]) or clause_problems or bool(
         ref is not None and (report["numbers"]["missing_vs_reference"] or report["numbers"]["extra_vs_reference"])
     )
     return 4 if args.strict and problems else 0

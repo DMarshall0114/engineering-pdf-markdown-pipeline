@@ -52,6 +52,7 @@ pip install keyring
 python tools/classify.py 规范.pdf                 # 单文件，输出 JSON
 python tools/classify.py 资料目录/ -r --format table  # 批量汇总
 python tools/classify.py 规范.pdf --pages          # 附带逐页判定与命中信号
+python tools/classify.py 规范.pdf --sample 0 --pages -o c.json  # 完整结果写文件，终端只打印一行摘要（Agent 推荐）
 ```
 
 输出示例（混排文档）：

@@ -1,8 +1,19 @@
+import json
 from datetime import datetime, timedelta, timezone
 
 from add_frontmatter import build_frontmatter
 from clean_transcript import clean_text, clean_transcript_text, is_watermark_line
-from qa_check import BUILTIN_RULES, apply_fixes, check_clauses, compare_numbers, scan, scan_forbidden, text_stats
+from qa_check import (
+    BUILTIN_RULES,
+    apply_fixes,
+    check_clauses,
+    compare_numbers,
+    group_issues,
+    scan,
+    scan_forbidden,
+    text_stats,
+)
+from qa_check import main as qa_main
 from rebuild_headings import rebuild_headings
 
 
@@ -157,3 +168,33 @@ def test_clause_out_of_order():
 def test_references_inside_sentences_are_not_clauses():
     r = check_clauses("应按本规范第3.2.5条执行。\n3.2.1 条文正文，见第 3.2.7 条。")
     assert r["clauses"] == 1 and r["first"] == "3.2.1"  # 句中引用不计
+
+
+def test_confusable_rules_spare_correct_words():
+    """"自己经常""人士建议"是正确写法，fix 级规则不得改动；真正的误识仍要修。"""
+    ok = "他自己经常检查。专家人士建议加固。博士建立模型。知己经验丰富。"
+    assert apply_fixes(ok, BUILTIN_RULES) == (ok, 0)
+    fixed, n = apply_fixes("该段巳经完工，管线己经迁改，士建工程另计。", BUILTIN_RULES)
+    assert fixed == "该段已经完工，管线已经迁改，土建工程另计。" and n == 3
+
+
+def test_issue_groups_collapse_repeated_hits():
+    text = "\n".join(["第１２３条"] * 50 + ["主娈电所"])
+    groups = group_issues(scan(text, BUILTIN_RULES), max_lines=5)
+    assert groups[0]["match"] == "主娈电所"  # fix 级排在 review 级之前
+    digits = [g for g in groups if g["level"] == "review"]
+    assert sum(g["count"] for g in digits) == 150 and len(digits) == 3
+    assert all(len(g["lines"]) == 5 for g in digits)
+
+
+def test_qa_cli_output_is_compact(tmp_path, capsys):
+    f = tmp_path / "a.md"
+    f.write_text("\n".join(["第１２３条"] * 200), encoding="utf-8")
+    assert qa_main([str(f), "--strict"]) == 4
+    out = capsys.readouterr().out
+    assert len(out.splitlines()) <= 5 and "×200" in out
+    assert qa_main([str(f), "--json"]) == 0
+    rep = json.loads(capsys.readouterr().out)
+    assert rep["issue_count"] == 600 and "issues" not in rep
+    assert qa_main([str(f), "--json", "--full"]) == 0
+    assert len(json.loads(capsys.readouterr().out)["issues"]) == 600
