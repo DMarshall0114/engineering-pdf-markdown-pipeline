@@ -6,30 +6,38 @@ platforms: [windows, macos, linux]
 
 # PDF → Markdown（中文工程文档）
 
-工具在仓库 `tools/` 下，只依赖 Python 3.10+ 标准库和一个 PDF 后端（PyMuPDF 或 pypdfium2）。
-下文 `$REPO` 指仓库所在目录。所有阈值在 `tools/classify.py` 顶部，含义见 `docs/routing-rules.md`。
+工具在 `$REPO/tools/`，只依赖 Python 3.10+ 标准库和一个 PDF 后端（PyMuPDF 或 pypdfium2）。
+阈值在 `tools/classify.py` 顶部，含义见 `docs/routing-rules.md`（调参时再读，平时不必读）。
 
-## 0. 每台机器第一次用：自检
+## 省 token 守则（贯穿全程）
+
+- **工具输出就是摘要，不要再读原始大文件。** classify 用 `-o` 写完整 JSON，终端只看一行摘要；
+  qa_check 默认按错词合并；mineru_cloud 只在 stderr 打印结论，明细在 `run_summary.json`。
+- **不要 `cat` 整本 Markdown 或 classify.json。** 要看某处，用 `grep -n` 定位，再 `sed -n 'a,bp'` 读几十行。
+  需要逐页信号时：`python -c "import json;p=json.load(open('classify.json',encoding='utf-8'))['pages'];print([x for x in p if x['page'] in (12,13)])"`。
+- **只核对被点名的页**：qa_check 的断点、mineru_cloud 的字数异常页、classify 的少数派页。
+  渲染原页核对时裁到相关区域、分辨率够读即可，不要整本渲染。
+- 批量目录先 `classify.py 目录/ -r --format table` 看一屏总表，再逐个处理需要关注的文件。
+
+## 0. 自检（每台机器第一次用）
 
 ```bash
-python $REPO/tools/doctor.py --json            # 只出报告，退出码总是 0
 python $REPO/tools/doctor.py --strict --json   # 关键项不满足时退出码 1
 ```
 
-Java 按 JAVA_HOME → PATH →（macOS）/usr/libexec/java_home 查找；输出里的 `tried` 列出被跳过的候选。
-
 按结果决定本机能走哪些路，**不要假设别的机器上的能力在这里也有**：
-- 没有 OpenDataLoader 或 Java < 11 → 文本页改用 PyMuPDF 直接抽取；
-- 没有 MinerU CLI、也没有云 API token → 扫描页只能标记出来，交给用户用 MinerU 图形版处理；
-- 不要调用不存在的脚本或命令，不要编造识别结果。
+- 没有 OpenDataLoader 或 Java < 11 → 文本页用 PyMuPDF `page.get_text()`；
+- 没有 MinerU CLI、也没有云 API token → 扫描页只标记出来，交给用户用 MinerU 图形版处理；
+- 不调用不存在的脚本或命令，不编造识别结果。
 
 ## 1. 探测
 
 ```bash
-python $REPO/tools/classify.py 文件.pdf --sample 0 --pages > classify.json
+python $REPO/tools/classify.py 文件.pdf --sample 0 --pages -o classify.json
 ```
 
-看 `document_type`、`recommended_engine`、`segments`、`figure_pages`、`warnings`。逐页判定：
+终端输出一行摘要：`document_type`、`recommended_engine`、`page_classes`、`segments`、`figure_pages`（页段串）、
+`warnings`，以及 `page_runs`（如 `1-160 text; 161 blank; 162-186 scan`）。后续工具直接吃 `classify.json`。
 
 | 页类型 | 处理 |
 |---|---|
@@ -50,54 +58,51 @@ python $REPO/tools/mineru_cloud.py 文件.pdf --classify-json classify.json -o �
        --forbid "<旧层错字1>" --forbid "<旧层错字2>" --strict
 ```
 
-规则：
-- 能否上传**只看配置**，不要自己判断内容是否涉密：在 `cloud_allowed_dirs` 内、且不命中排除名单
-  （`cloud_denied_dirs` / `cloud_denied_patterns`）才能上传。排除名单优先，任何参数都不能绕过。
-  不在白名单、又不确定时，**先问用户**；用户明确同意后才加 `--allow-outside-whitelist`。
-- 配置或调整白名单前，先列出各目录的一级子目录给用户过目；名称带"企业标准、内部、院发"等的子目录要么排除，要么问用户。
-- 整本（或 `segments` 页段）一次提交，不要逐页提交。
-- token 只从环境变量或系统钥匙串读取；汇报时只说"读取成功、长度 N"，不显示任何字符。
+- 能否上传**只看配置**，不自己判断内容是否涉密：在 `cloud_allowed_dirs` 内、且不命中
+  `cloud_denied_dirs` / `cloud_denied_patterns` 才能上传。排除名单优先，任何参数都不能绕过。
+  不在白名单又不确定时**先问用户**；用户明确同意后才加 `--allow-outside-whitelist`。
+- 配置白名单前，先列出各目录的一级子目录给用户过目；名称带"企业标准、内部、院发"等的要么排除，要么问用户。
+- 整本（或 `segments` 页段）一次提交，不逐页提交。
+- token 只从环境变量或系统钥匙串读取；汇报时只说"读取成功、长度 N"。
 - 退出码：0 成功，1 参数/配置，3 API/网络，4 质检未过，5 白名单拒绝。
 
 ## 3. 本地处理
 
-- 文本页：`opendataloader-pdf` fast 模式（需 Java 11+），没有就用 PyMuPDF `page.get_text()`。
-- 扫描页：本地 MinerU CLI，使用 OCR 方法（参数以所装版本 `--help` 为准）。
-- 含图页：按 `figures` 外接框以 2 倍分辨率裁图（PyMuPDF：`page.get_pixmap(clip=..., matrix=fitz.Matrix(2, 2))`），
-  白名单内可送云 API，白名单外只标记"含图，需单独识别"并输出外接框，交用户处理；结果按 `y0` 插回正文。
-- 视觉模型：只有在用已知答案的样本实测过、超时率低且不漏字时才可使用；输出未经人工复核不得写进成果。
+- 文本页：`opendataloader-pdf` fast（需 Java 11+），没有就 PyMuPDF `page.get_text()`。
+- 扫描页：本地 MinerU CLI，OCR 方法（参数以所装版本 `--help` 为准）。
+- 含图页：按 `figures` 外接框 2 倍分辨率裁图（`page.get_pixmap(clip=..., matrix=fitz.Matrix(2, 2))`），
+  白名单内可送云 API，白名单外只标记"含图，需单独识别"并给出外接框；结果按 `y0` 插回正文。
+- 视觉模型：只有用已知答案的样本实测过、超时率低且不漏字时才用；未经人工复核不得写进成果。
 
-## 4. 质检（每次都做）
-
-先清洗（fast 抽取的结果常混进页眉页脚、"姓名(工号)部门 时间"签署水印，或双栏断词空格）：
+## 4. 质检（每次都做，顺序固定）
 
 ```bash
+# ① 清洗：页眉页脚、"姓名(工号)部门 时间"签署水印、双栏断词空格
 python $REPO/tools/clean_transcript.py 结果.md -o 结果.clean.md --reflow --report 删除行.txt --strict
+# ② 形近字 + 条文连续性 + 禁用串（输出已按错词合并，直接读终端即可）
+python $REPO/tools/qa_check.py 结果.clean.md --clauses --forbid "<已知错字>" --strict
+# ③ 有两个版本时比数字（OCR vs fast、清洗前 vs 清洗后）
+python $REPO/tools/qa_check.py 结果_ocr.md --against 结果_fast.md
+# ④ 确认 fix 级命中无误后再自动修正
+python $REPO/tools/qa_check.py 结果.clean.md --fix -o 结果.fixed.md
 ```
 
-再检查：
-
-```bash
-python $REPO/tools/qa_check.py 结果.md --clauses --forbid "<已知错字>" --strict
-python $REPO/tools/qa_check.py 结果_ocr.md --against 结果_fast.md     # 两个版本比数字
-```
-
-- **禁用串**：扫描件旧 OCR 层里核实过的错字不得出现，出现即说明沿用了旧层。只填旧层**特有**的错字，
-  不要填原文本来就有的内容（如签署水印），否则全是假阳性。
-- **条文连续性**：每节 x.y.z 从 1 起连续；跳号、重号逐个渲染原页核对（规范本身也可能删条）。
-- **逐页字数**：`mineru_cloud.py` 自动比对新结果与原文字层的每页汉字数，比值 <0.8 或 >1.2 的页要核对。
-- 统计字数用汉字数，不用字节数（UTF-8 一个汉字 3 字节）。
-- 最后：`rebuild_headings.py` 重建标题层级，`add_frontmatter.py` 写入来源、SHA-256、引擎。
+- **禁用串**：只填旧 OCR 层里核实过的、旧层**特有**的错字；不要填原文本来就有的内容（如签署水印），否则全是假阳性。
+- **条文连续性**：每节 x.y.z 从 1 起连续；跳号、重号逐个对照原页（规范本身也可能删条，不要凭空补条）。
+  只提交了部分页段时，页段边界处的跳号是正常的。
+- **fix 级规则**：动手前看一眼每类命中的上下文（终端已给出）；有疑问的写进 `--dict` 前先在原页核实。
+  `review` 级（全角数字、字母 O/l 混入数字等）只提示，不自动改。
+- **逐页字数**：`mineru_cloud.py` 自动比对每页汉字数，比值 <0.8 或 >1.2 的页要核对。
+- 字数一律用汉字数，不用字节数（UTF-8 一个汉字 3 字节）。
+- 最后：`rebuild_headings.py` 重建标题层级，`add_frontmatter.py --classify-json classify.json` 写入来源、SHA-256、引擎。
 
 ## 5. 平台相关的坑
 
-- 判断命令是否存在用 `shutil.which()`；读原生命令输出用 `tools/_compat.py` 的 `run_text()`。
-  Windows 原生命令输出是 GBK，Python 处于 UTF-8 模式时 `text=True` 会解码失败，而且异常可能被吞掉，
-  被误判成"没装"。不要用 `errors="replace"` 掩盖——中文路径会静默变乱码。
-- 读写文件一律 `encoding="utf-8"`。
-- 路径一律从配置读取，不写死盘符或用户名。
+- 判断命令是否存在用 `shutil.which()`；读原生命令输出用 `tools/_compat.py` 的 `run_text()`
+  （Windows 原生命令输出 GBK，`text=True` 会解码失败并可能被误判成"没装"；不要用 `errors="replace"` 掩盖）。
+- 读写文件一律 `encoding="utf-8"`；路径从配置读取，不写死盘符或用户名。
 
 ## 汇报格式
 
-完成后报告：文件名与页数、各页类型计数、走了哪条路、耗时、云 API 消耗页数、
-禁用串检查结果、条文编号首尾与断点、字数异常页、输出目录。失败或跳过的步骤如实说明原因。
+文件名与页数、`page_runs`、走了哪条路、耗时、云 API 消耗页数、禁用串结果、条文编号首尾与断点、
+字数异常页、输出目录。失败或跳过的步骤如实说明原因。不要在汇报里粘贴大段原文或完整 JSON。

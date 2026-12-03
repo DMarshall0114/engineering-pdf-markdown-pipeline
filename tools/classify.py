@@ -14,6 +14,8 @@ classify.py - 轻量 PDF 结构探测与转换引擎路由推荐工具
     python tools/classify.py 文件.pdf --pages             # 附带逐页明细
     python tools/classify.py 文件.pdf --sample 0          # 全量逐页扫描
     python tools/classify.py 目录/ --format table         # 终端表格汇总
+    python tools/classify.py 文件.pdf --sample 0 --pages -o c.json
+                                  # 完整 JSON 写入文件，终端只打印精简摘要（给 Agent 用，省 token）
 
 退出码：0 成功；1 参数错误；2 存在探测失败的文件。
 """
@@ -392,6 +394,45 @@ def _iter_pdf_paths(inputs: list[str], recursive: bool) -> Iterable[str]:
             yield item
 
 
+def compress_pages(pages: Iterable[int]) -> str:
+    """[1,2,3,5,7,8] -> "1-3,5,7-8"。"""
+    runs: list[list[int]] = []
+    for p in sorted(set(pages)):
+        if runs and p == runs[-1][1] + 1:
+            runs[-1][1] = p
+        else:
+            runs.append([p, p])
+    return ",".join(f"{a}-{b}" if a != b else str(a) for a, b in runs)
+
+
+def page_runs(pages: list[dict]) -> str:
+    """把逐页判定压成 "1-160 text; 161 blank; 162-186 scan"。采样模式下只是采样页序列。"""
+    runs: list[list] = []
+    for v in pages:
+        if runs and runs[-1][2] == v["cls"] and v["page"] == runs[-1][1] + 1:
+            runs[-1][1] = v["page"]
+        else:
+            runs.append([v["page"], v["page"], v["cls"]])
+    return "; ".join(f"{a}-{b} {c}" if a != b else f"{a} {c}" for a, b, c in runs)
+
+
+BRIEF_KEYS = ("file", "total_pages", "sampled_pages", "document_type", "recommended_engine",
+              "page_classes", "segments", "warnings")
+
+
+def brief(result: dict) -> dict:
+    """精简摘要：只留路由决策需要的字段，逐页明细压成页段字符串。完整结果请用 -o 写文件。"""
+    if "error" in result:
+        return {"file": result["file"], "error": result["error"]}
+    out = {k: result[k] for k in BRIEF_KEYS if k in result and result[k] not in (None, [], {})}
+    out["recommended_engine"] = result.get("recommended_engine")
+    if result.get("figure_pages"):
+        out["figure_pages"] = compress_pages(result["figure_pages"])
+    if result.get("pages"):
+        out["page_runs"] = page_runs(result["pages"])
+    return out
+
+
 def _table_row(r: dict) -> str:
     if "error" in r:
         return f"{'ERROR':<24} {'-':>5}  {r['file']}  ({r['error']})"
@@ -405,8 +446,10 @@ def main(argv: list[str] | None = None) -> int:
                     help=f"均匀采样页数；0=全量扫描；默认 ≤{AUTO_FULL_SCAN_PAGES} 页全量，否则采样 {DEFAULT_SAMPLE} 页")
     ap.add_argument("--pages", action="store_true", help="输出逐页判定明细")
     ap.add_argument("--recursive", "-r", action="store_true", help="递归遍历目录")
-    ap.add_argument("--format", choices=["json", "jsonl", "table"], default=None,
-                    help="输出格式：单文件默认 json，多文件默认 jsonl")
+    ap.add_argument("--format", choices=["json", "jsonl", "table", "brief"], default=None,
+                    help="输出格式：单文件默认 json，多文件默认 jsonl；brief=每文件一行精简摘要；指定 -o 时默认 brief")
+    ap.add_argument("-o", "--output", metavar="FILE",
+                    help="完整结果写入该文件（单文件为 JSON，多文件为 JSONL），标准输出默认只打印精简摘要")
     ap.add_argument("--backend", choices=["pymupdf", "pypdfium2"], default=None, help="强制指定 PDF 后端")
     args = ap.parse_args(argv)
     ensure_utf8_stdio()
@@ -415,33 +458,49 @@ def main(argv: list[str] | None = None) -> int:
     if not paths:
         print("未找到 PDF 文件", file=sys.stderr)
         return 1
-    fmt = args.format or ("json" if len(paths) == 1 else "jsonl")
+    fmt = args.format or ("brief" if args.output else "json" if len(paths) == 1 else "jsonl")
+    sink = open(args.output, "w", encoding="utf-8") if args.output else None  # noqa: SIM115
 
     failed = 0
-    for path in paths:
-        try:
-            result = inspect_pdf(path, args.sample, args.backend, include_pages=args.pages)
-        except BackendUnavailable as e:
-            print(f"错误: {e}", file=sys.stderr)
-            return 1
-        except (EncryptedPDF, FileNotFoundError, RuntimeError) as e:
-            failed += 1
-            result = {"file": os.path.basename(path), "path": os.path.abspath(path), "error": str(e)}
-        except Exception as e:  # noqa: BLE001 - 批量模式下单个坏文件不应中断
-            failed += 1
-            result = {"file": os.path.basename(path), "path": os.path.abspath(path),
-                      "error": f"{type(e).__name__}: {e}"}
-
-        if fmt == "json":
-            print(json.dumps(result, ensure_ascii=False, indent=2))
-        elif fmt == "jsonl":
-            print(json.dumps(result, ensure_ascii=False))
-        else:
-            print(_table_row(result))
-        sys.stdout.flush()
-
+    try:
+        for path in paths:
+            failed += _run_one(path, args, fmt, sink, single=len(paths) == 1)
+    except BackendUnavailable as e:
+        print(f"错误: {e}", file=sys.stderr)
+        return 1
+    finally:
+        if sink:
+            sink.close()
     return 2 if failed else 0
 
+
+def _run_one(path: str, args: argparse.Namespace, fmt: str, sink, single: bool) -> int:
+    """处理一个文件，返回 1 表示探测失败。BackendUnavailable 向上抛出。"""
+    failed = 0
+    try:
+        result = inspect_pdf(path, args.sample, args.backend, include_pages=args.pages)
+    except BackendUnavailable:
+        raise
+    except (EncryptedPDF, FileNotFoundError, RuntimeError) as e:
+        failed = 1
+        result = {"file": os.path.basename(path), "path": os.path.abspath(path), "error": str(e)}
+    except Exception as e:  # noqa: BLE001 - 批量模式下单个坏文件不应中断
+        failed = 1
+        result = {"file": os.path.basename(path), "path": os.path.abspath(path),
+                  "error": f"{type(e).__name__}: {e}"}
+
+    if sink:
+        sink.write(json.dumps(result, ensure_ascii=False, indent=2 if single else None) + "\n")
+    if fmt == "json":
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif fmt == "jsonl":
+        print(json.dumps(result, ensure_ascii=False))
+    elif fmt == "brief":
+        print(json.dumps(brief(result), ensure_ascii=False, separators=(",", ":")))
+    else:
+        print(_table_row(result))
+    sys.stdout.flush()
+    return failed
 
 if __name__ == "__main__":
     sys.exit(main())

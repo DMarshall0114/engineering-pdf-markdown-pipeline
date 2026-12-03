@@ -5,10 +5,12 @@ import pytest
 from _pdfbackend import RawPage, _unrotated_box, _visible_box
 from classify import (
     classify_page,
+    compress_pages,
     count_chinese_chars,
     garbled_ratio,
     inspect_pdf,
     main,
+    page_runs,
     repeated_lines,
     sample_indices,
 )
@@ -197,3 +199,26 @@ def test_cli_batch_jsonl_and_errors(samples, tmp_path, capsys):
 def test_cli_missing_file_reports_error(capsys):
     assert main(["/nonexistent/x.pdf"]) == 2
     assert "error" in json.loads(capsys.readouterr().out)
+
+
+def test_compress_pages_and_runs():
+    assert compress_pages([5, 1, 2, 3, 7, 8, 3]) == "1-3,5,7-8"
+    assert compress_pages([]) == ""
+    pages = [{"page": i, "cls": c} for i, c in enumerate(["text"] * 3 + ["blank", "scan", "scan"], 1)]
+    assert page_runs(pages) == "1-3 text; 4 blank; 5-6 scan"
+    # 采样模式下页码不连续，不应合并成一段
+    assert page_runs([{"page": 1, "cls": "text"}, {"page": 9, "cls": "text"}]) == "1 text; 9 text"
+
+
+def test_cli_output_file_with_brief_stdout(samples, tmp_path, capsys):
+    """-o：完整 JSON 进文件，标准输出只有一行精简摘要（Agent 不必读逐页明细）。"""
+    out = tmp_path / "c.json"
+    assert main([samples["mixed"], "--sample", "0", "--pages", "-o", str(out)]) == 0
+    stdout = capsys.readouterr().out.strip()
+    assert "\n" not in stdout
+    b = json.loads(stdout)
+    full = json.loads(out.read_text(encoding="utf-8"))
+    assert full["pages"] and "pages" not in b and "path" not in b
+    assert b["recommended_engine"] == "split" and b["segments"] == full["segments"]
+    assert b["page_runs"].startswith("1-3 text; 4-6 scan")
+    assert len(stdout) < len(json.dumps(full, ensure_ascii=False)) / 3
