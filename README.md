@@ -100,8 +100,13 @@ python tools/clean_transcript.py 纪要.md -o 纪要.clean.md --reflow --report 
 python tools/rebuild_headings.py out/规范.md -o out/规范.md
 python tools/qa_check.py out/规范_ocr.md --against out/规范_fast.md   # 形近字 + 数字比对
 python tools/qa_check.py out/规范_ocr.md --clauses --forbid "Zm内" --strict  # 条文编号连续性 + 禁用串
+python tools/qa_check.py out/规范_ocr.md --fix -o out/规范_fixed.md   # 另存修正稿 + 逐处修改记录 out/规范_fixed.md.fixes.json
 python tools/add_frontmatter.py out/规范.md --source 规范.pdf --classify-json c.json --in-place
 ```
+
+`--fix` 的约束（宁漏勿错）：不得用 `-o` 覆盖输入文件；每处替换都记入修改记录（行号、原文、新值、规则）；
+`--dict` 词表里改动数字、字母（单位/型号/标准号）、比较符号或否定/情态词（不、无、应、宜、可……）的条目
+自动降为 review 级，只报告不替换。
 
 ---
 

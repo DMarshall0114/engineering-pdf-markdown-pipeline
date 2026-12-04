@@ -84,8 +84,11 @@ python $REPO/tools/qa_check.py 结果.clean.md --clauses --forbid "<已知错字
 # ③ 有两个版本时比数字（OCR vs fast、清洗前 vs 清洗后）
 python $REPO/tools/qa_check.py 结果_ocr.md --against 结果_fast.md
 # ④ 确认 fix 级命中无误后再自动修正
-python $REPO/tools/qa_check.py 结果.clean.md --fix -o 结果.fixed.md
+python $REPO/tools/qa_check.py 结果.clean.md --fix -o 结果.fixed.md   # 修改记录自动写到 结果.fixed.md.fixes.json
 ```
+
+- **自动修正**：只改形近字，不改数字、单位、标准号、否定词（词表里这类条目会被降为 review，终端会列出）。
+  不要用 `-o` 覆盖原稿（会被拒绝）；交付时把 `.fixes.json` 一并保留，作为改动凭证。
 
 - **禁用串**：只填旧 OCR 层里核实过的、旧层**特有**的错字；不要填原文本来就有的内容（如签署水印），否则全是假阳性。
 - **条文连续性**：每节 x.y.z 从 1 起连续；跳号、重号逐个对照原页（规范本身也可能删条，不要凭空补条）。
