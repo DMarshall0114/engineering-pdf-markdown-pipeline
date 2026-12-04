@@ -47,6 +47,24 @@ pip install -U opendataloader-pdf
 pip install keyring
 ```
 
+### 一条命令跑完（统一入口，可续跑）
+```bash
+python tools/pipeline.py run 规范.pdf -o jobs/规范 --headings --clauses --fix --strict
+python tools/pipeline.py resume jobs/规范     # 中断后、或人工结果放进 inbox/ 后继续，只处理未完成的页段
+python tools/pipeline.py status jobs/规范     # 只看结论
+```
+探测 → 按页段转换 → 合并 → 后处理 → 质检 → 溯源 frontmatter，全部记录在任务目录里：
+`manifest.json`（原文件 SHA-256、选项、本机引擎版本）、`plan.json`、`state.json`（每段状态）、
+`result.raw.md`（未经后处理的对照稿）、`result.md`、`report.json`。
+
+- **结论分三种**：`complete`（所有页段都有结果）、`partial`（有页段未完成，`result.md` 对应位置有醒目的缺失标记）、
+  `failed`（无法交付）。另有独立的 `review_required`：引擎退回、图中文字未识别、禁用串、条文断点、形近字等需人工核对。
+  **"处理完整"不等于"内容准确"。**
+- **退出码**：0 complete；1 参数/任务目录错误；2 partial；3 failed；4 complete 但需复核（`--strict`）。
+- **扫描/图纸页段**默认 `--ocr-engine manual`：报告会写明把哪几页交给 MinerU 处理、结果存到 `inbox/<段ID>.md`，再 `resume`；
+  `--ocr-engine cloud` 调用 `mineru_cloud.py`，白名单与强制 OCR 规则不变，被拒绝的段不会反复重试。
+- 原文件变了，`resume` 会拒绝续跑。下面的单个脚本仍可独立使用。
+
 ### 2. 先探测，再路由
 ```bash
 python tools/classify.py 规范.pdf                 # 单文件，输出 JSON
@@ -141,6 +159,7 @@ python tools/add_frontmatter.py out/规范.md --source 规范.pdf --classify-jso
 
 | 工具 | 作用 | 对应排坑条目 |
 |---|---|---|
+| [`tools/pipeline.py`](tools/pipeline.py) | 统一入口：任务目录、按页段转换、断点续跑、complete/partial/failed 结论与复核项 | 坑 1、3、11、17 |
 | [`tools/doctor.py`](tools/doctor.py) | 环境自检：后端、引擎、Java、CLI、token、白名单 | 坑 19 |
 | [`tools/classify.py`](tools/classify.py) | 逐页探测与引擎路由，混排文档输出页段，文本页大图定位 | 坑 1、3、13~15、18、20、22 |
 | [`tools/mineru_cloud.py`](tools/mineru_cloud.py) | MinerU 云 API：白名单、强制 OCR、整本提交、结果质检 | 坑 12、16、17、23 |

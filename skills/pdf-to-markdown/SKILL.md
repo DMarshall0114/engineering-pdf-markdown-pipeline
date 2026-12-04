@@ -30,6 +30,20 @@ python $REPO/tools/doctor.py --strict --json   # 关键项不满足时退出码 
 - 没有 MinerU CLI、也没有云 API token → 扫描页只标记出来，交给用户用 MinerU 图形版处理；
 - 不调用不存在的脚本或命令，不编造识别结果。
 
+## 统一入口（单个文件优先用它）
+
+```bash
+python $REPO/tools/pipeline.py run 文件.pdf -o 任务目录 --headings --clauses --fix --strict
+```
+
+- 只看终端摘要和 `report.json`，不要读 `result.md` 全文：`status`、`review_required`、`reasons`（未完成的段与原因）、
+  `review_items`（需核对的段/页）、`qa.issue_groups`。
+- `partial`：按 `reasons` 里的提示把扫描段交给 MinerU，结果存为 `任务目录/inbox/<段ID>.md`，再 `resume 任务目录`。
+  不要自己编造缺失页段的内容，也不要把 `partial` 汇报成完成。
+- 云端处理：`--ocr-engine cloud`（或 `resume 任务目录 --ocr-engine cloud`），白名单规则同第 2 节。
+- 退出码：0 complete；1 参数错误；2 partial；3 failed；4 complete 但需复核。
+- 下面各节是分步做法，排查问题或需要精细控制时用。
+
 ## 1. 探测
 
 ```bash

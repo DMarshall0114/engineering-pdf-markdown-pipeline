@@ -2,9 +2,17 @@
 
 ## Unreleased
 
-主题：自动修正必须留下证据，且不得改动关键数据。
+主题：一条命令跑完、可续跑、结论明确；自动修正必须留下证据，且不得改动关键数据。
 
 ### 新增
+- **pipeline.py（统一入口）**：`run` / `resume` / `status`。探测 → 按页段转换 → 合并 → 后处理 → 质检 → frontmatter，
+  全部记录在任务目录（`manifest.json`、`plan.json`、`state.json`、`segments/`、`inbox/`、`result.raw.md`、`result.md`、`report.json`）。
+  - 每个页段完成即落盘，中断后 `resume` 只处理未完成的段；原文件 SHA-256 变化时拒绝续跑。
+  - 结论 `complete` / `partial` / `failed` 与 `review_required` 分开；退出码 0 / 2 / 3，`--strict` 时需复核返回 4。
+  - 缺失页段在 `result.md` 中留醒目标记，不悄悄跳过；每段前有 `<!-- 段ID · 页码 · 引擎 -->` 来源注释，文本层直抽时逐页标页码。
+  - 文本页段：OpenDataLoader（只送该页段，不送整本）；不可用时退回 PDF 文本层直抽并列入复核项（`--no-fallback` 关闭）。
+  - 扫描/图纸页段：默认等待人工结果放入 `inbox/`；`--ocr-engine cloud` 调用 `mineru_cloud.py`，白名单拒绝的段默认不重试。
+  - `--fix` 只改正文，不改 frontmatter；修改记录的行号对应最终 `result.md`。
 - **qa_check**：`--fix` 记录每一处替换（行号、原文、新值、规则、上下文）。有 `-o` 时自动写 `<输出>.fixes.json`，
   也可用 `--fix-log` 指定路径；终端/JSON 报告新增按错词合并的 `fix_groups`，`--full` 附逐处明细 `fix_changes`。
 
