@@ -5,7 +5,7 @@ ledger.py - 内容台账：逐页记录"发现了什么、最后去了哪里"
 字数、编号连续性都正常，并不能说明内容完整：一整张参数表、半页正文丢了，字数可能照样"看着正常"。
 台账逐页对照原 PDF 与最终 result.md，每一页、每个已知内容块都必须落到下列一种状态：
 
-    output        已输出（文字层的句子 ≥90% 能在结果中找到）
+    output        已输出（文字层的句子 ≥90% 能在结果中找到；原文唯一的句段被引擎排到别处也算找到，记 moved）
     incomplete    部分缺失（60%~90%），列出找不到的句子
     lost          大部分缺失（<60%）
     excluded      有理由地排除（空白页；被清洗删除的水印行不计入缺失）
@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -95,11 +96,14 @@ def _span(lines: list[int]) -> list[int] | None:
     return [s[0], s[-1]]
 
 
-def page_coverage(layer_text: str, hay: Haystack, excluded: set[str]) -> dict[str, Any]:
+def page_coverage(layer_text: str, hay: Haystack, excluded: set[str],
+                  source_counts: Counter | None = None) -> dict[str, Any]:
+    """source_counts：整本原文里每个句段出现的次数。只出现一次的句段在结果别处找到，记为"挪了位置"
+    （引擎把表格、图注、侧栏排到了别处），算已输出；原文里重复的句段不这样放宽，免得丢页被别页同样的文字掩盖。"""
     pieces = chunks(layer_text)
     size = sum(len(p) for p, _ in pieces)
     back, ahead = size // 2 + 200, size * 2 + 2000  # 允许页内轻微乱序与前后页少量串位
-    found, lost, skipped, elsewhere = 0, 0, 0, 0
+    found, lost, skipped, elsewhere, moved = 0, 0, 0, 0, 0
     missing: list[str] = []
     hit_lines: list[int] = []
     for piece, raw in pieces:
@@ -107,6 +111,10 @@ def page_coverage(layer_text: str, hay: Haystack, excluded: set[str]) -> dict[st
             skipped += 1
             continue
         pos, far = hay.find_near(piece, back, ahead)
+        if pos is None and far and source_counts is not None and source_counts[piece] == 1:
+            found += 1
+            moved += 1
+            continue
         if pos is None:
             lost += 1
             elsewhere += far
@@ -119,8 +127,10 @@ def page_coverage(layer_text: str, hay: Haystack, excluded: set[str]) -> dict[st
     out = {"chunks": total, "found": found, "excluded_chunks": skipped,
            "coverage": round(found / total, 3) if total else None,
            "missing_samples": missing[:MISSING_SAMPLES], "result_lines": _span(hit_lines)}
+    if moved:
+        out["moved"] = moved  # 原文唯一的句段在结果别处找到：位置变了，内容在
     if elsewhere:
-        out["found_elsewhere"] = elsewhere  # 结果别处有同样文字，可能是串页或重复，也可能本页确实丢了
+        out["found_elsewhere"] = elsewhere  # 原文重复的句段只在别处找到：可能串页，也可能本页确实丢了
     return out
 
 
@@ -178,6 +188,16 @@ def build_ledger(*, plan: dict, segments: list[dict], states: dict[str, dict], r
             if cl.exists():
                 blocks_by_page.update(mineru_blocks(json.loads(cl.read_text(encoding="utf-8")), hay))
 
+    layers: dict[int, str] = {}
+
+    def layer_of(no: int) -> str:
+        if no not in layers:
+            layers[no] = page_text(no)
+        return layers[no]
+
+    checkable = [p["page"] for p in plan.get("pages", []) if p["cls"] in COVERAGE_CLASSES]
+    source_counts: Counter = Counter(piece for no in checkable for piece, _ in chunks(layer_of(no)))
+
     pages_out = []
     for p in sorted(plan.get("pages", []), key=lambda x: x["page"]):
         no, cls = p["page"], p["cls"]
@@ -190,7 +210,7 @@ def build_ledger(*, plan: dict, segments: list[dict], states: dict[str, dict], r
         elif not seg or st.get("status") != "done":
             entry.update(status="not_converted", reason=f"页段状态 {st.get('status', 'pending')}")
         elif cls in COVERAGE_CLASSES:
-            cov = page_coverage(page_text(no), hay, excluded)
+            cov = page_coverage(layer_of(no), hay, excluded, source_counts)
             entry.update(cov)
             entry["status"] = _status(cov["coverage"])
             if cov["coverage"] is None:

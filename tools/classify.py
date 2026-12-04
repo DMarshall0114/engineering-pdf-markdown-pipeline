@@ -61,6 +61,8 @@ DRAW_BYTES_MIN = 300_000
 FIGURE_MIN_AREA = 0.15  # 文本页中单张图片占页面 ≥15%：图中文字 fast 抽不到，列入 figures 另行识别
 WATERMARK_REPEAT = 0.5  # 某行文字出现在 ≥50% 的采样页上，视为水印/页眉页脚
 WATERMARK_MIN_PAGES = 3  # 采样页少于该数时不做跨页重复判断
+BACKGROUND_FIGURE_AREA = 0.85  # 文本页上近乎整页的图，且多页同一位置重复：页面背景/水印，不是插图
+BACKGROUND_FIGURE_REPEAT = 0.5
 PROSE_MIN_CJK = 200
 PROSE_PUNCT_PER_100 = 4.0  # 每 100 个汉字中句读标点数，条文正文通常 6~12
 DRAWING_SCORE = 3
@@ -259,6 +261,31 @@ def classify_page(p: RawPage, repeated: frozenset[str] = frozenset()) -> PageVer
     )
 
 
+def drop_background_figures(verdicts: list[PageVerdict]) -> list[dict]:
+    """文本页上近乎整页、且多页同一位置重复的图是页面背景或水印（文字层在它上面），从 figures 中去掉。
+
+    只看整页大小的图：幻灯片每页同一位置放不同插图很常见，不能按"位置重复"一刀切。
+    返回被排除的 [{bbox, pages}]。
+    """
+    text_pages = [v for v in verdicts if v.cls == "text"]
+    if len(text_pages) < WATERMARK_MIN_PAGES:
+        return []
+    key = lambda f: tuple(round(x / 2) * 2 for x in f[:4])  # noqa: E731 - 2pt 内视为同一位置
+    counts = Counter(key(f) for v in text_pages for f in v.figures if f[4] >= BACKGROUND_FIGURE_AREA)
+    need = max(WATERMARK_MIN_PAGES, BACKGROUND_FIGURE_REPEAT * len(text_pages))
+    bg = {k for k, n in counts.items() if n >= need}
+    if not bg:
+        return []
+    for v in text_pages:
+        kept = [f for f in v.figures if not (f[4] >= BACKGROUND_FIGURE_AREA and key(f) in bg)]
+        if len(kept) != len(v.figures):
+            v.signals = [x for x in v.signals if "张大图" not in x] + ["整页背景/水印图已排除"]
+            if kept:
+                v.signals.append(f"含 {len(kept)} 张大图，图中文字需另行识别")
+            v.figures = kept
+    return [{"bbox": list(k), "pages": counts[k]} for k in sorted(bg)]
+
+
 def sample_indices(total: int, sample: int | None) -> list[int]:
     """均匀采样（而非只看前几页：封面、目录页常导致误判）。sample=0 表示全量。"""
     if total <= 0:
@@ -345,6 +372,10 @@ def inspect_pdf(
     if counts.get("scan_ocr_layer"):
         warnings.append("存在带隐形 OCR 文字层的扫描页：该层的条文编号、尺寸、标准号错误率高，正式入库须重新识别，"
                         "并强制 OCR（MinerU 云 API is_ocr=true / 本地 OCR 方法），否则引擎可能沿用这层文字。")
+    background = drop_background_figures(verdicts)
+    if background:
+        warnings.append(f"{sum(b['pages'] for b in background)} 个文本页上有同一位置的整页图（页面背景/水印），"
+                        "已不计入 figures。")
     figure_pages = [v.page for v in verdicts if v.figures]
     if figure_pages:
         warnings.append(f"{len(figure_pages)} 个文本页含大图，图中文字 fast 模式抽不到，"
@@ -374,6 +405,8 @@ def inspect_pdf(
     }
     if figure_pages:
         result["figure_pages"] = figure_pages
+    if background:
+        result["background_figures"] = background
     if doc_type == "mixed":
         result["segments"] = build_segments(verdicts, total, full_scan)
     if include_pages:

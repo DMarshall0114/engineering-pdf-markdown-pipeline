@@ -113,3 +113,17 @@ def test_every_backend_has_text_and_render(samples, backend):
         assert review_html._png_size(png)[0] > 500  # A4 宽 595pt
     finally:
         doc.close()
+
+
+def test_unique_text_moved_far_away_counts_as_present():
+    """引擎把本页的表格排到了很远处：原文唯一的句段算"挪了位置"，原文重复的句段仍算缺失。"""
+    from collections import Counter
+
+    page = "\n".join(unique_clause(1, k) for k in range(1, 5))
+    filler = "\n".join(unique_clause(9, k) for k in range(1, 16)) * 20
+    hay = Haystack(filler + "\n" + page)
+    uniq = Counter(p for p, _ in chunks(page))
+    cov = page_coverage(page, hay, set(), uniq)
+    assert cov["coverage"] == 1.0 and cov["moved"] == len(uniq)
+    dup = Counter({p: 2 for p in uniq})  # 同样的文字在原文别页也有：不能放宽
+    assert page_coverage(page, Haystack(filler + "\n" + page), set(), dup)["coverage"] == 0.0

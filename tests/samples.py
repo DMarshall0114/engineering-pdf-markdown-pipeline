@@ -78,6 +78,18 @@ def _engineering_page(c: canvas.Canvas) -> None:
         c.drawString(50, 800 - k * 40, line)
 
 
+def _background_spec_page(c: canvas.Canvas, seed: int = 0) -> None:
+    """整页浅色背景图（如带底纹的电子版规范）上叠正常文字层。"""
+    w, h = A4
+    img = Image.new("RGB", (120, 170), (250, 248, 240))
+    ImageDraw.Draw(img).text((30, 80), "BG", fill=(235, 230, 220))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    buf.seek(0)
+    c.drawImage(ImageReader(buf), 0, 0, w, h)
+    _unique_spec_page(c, seed)
+
+
 def _scan_image(w: int, h: int, seed: int = 0) -> ImageReader:
     rnd = random.Random(seed)
     img = Image.new("L", (w, h), 245)
@@ -210,6 +222,7 @@ def build_all(out_dir: str) -> dict[str, str]:
 
     make("spec", [lambda c, i=i: _spec_page(c, i) for i in range(6)])
     make("engineering", [_engineering_page])
+    make("spec_background", [lambda c, i=i: _background_spec_page(c, i) for i in range(1, 6)])
     make("spec_unique", [lambda c, i=i: _unique_spec_page(c, i) for i in range(1, 5)])
     make("drawing", [lambda c, i=i: _drawing_page(c, i) for i in range(3)])
     make("drawing_rotated", [lambda c, i=i: _rotated_drawing_page(c, i) for i in range(2)])
