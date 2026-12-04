@@ -262,3 +262,12 @@ def test_qa_cli_fix_writes_log_and_refuses_overwrite(tmp_path, capsys):
     assert json.loads(custom.read_text(encoding="utf-8"))["output"] == "-"
 
     assert qa_main([str(src), "--fix-log", str(custom)]) == 1  # 没有 --fix
+
+
+def test_clause_explanation_heading_variants():
+    body = "1.0.1 甲\n1.0.2 乙\n2.0.1 丙\n"
+    for head in ("# 条文说明", "附：条文说明", "## 《建筑防火通用规范》GB 55037-2022 条文说明", "**条 文 说 明**"):
+        r = check_clauses(body + head + "\n" + body)
+        assert r["sections"] == 2 and not r["duplicates"], head
+    r = check_clauses(body + "具体做法见本规范条文说明\n" + body)  # 句中提到不算分隔
+    assert r["sections"] == 1 and len(r["duplicates"]) == 3

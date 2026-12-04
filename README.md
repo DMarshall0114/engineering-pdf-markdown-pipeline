@@ -71,6 +71,9 @@ python tools/pipeline.py status jobs/规范     # 只看结论
   `--ocr-engine cloud` 调用 `mineru_cloud.py`，白名单与强制 OCR 规则不变，被拒绝的段不会反复重试。
 - `--ocr-engine local`：本机 MinerU 4.x（`mineru parse --pages a-b --tier basic`），走本地服务、**不加 `--remote`**，
   需先 `mineru server start`。它没有强制 OCR 选项，含隐形 OCR 层的扫描页会列入复核项，请抽查确认是重新识别的结果。
+  处理不能外传的文件时，先把 MinerU 的远程地址指向不可达地址再重启服务，做完再恢复（实测远程不可达时本地解析照常完成）：
+  `mineru config set parse_server.remote.url http://127.0.0.1:9 && mineru server restart`；
+  恢复：`mineru config set parse_server.remote.url https://mineru.net/api && mineru server restart`。
 - `--clauses`（条文编号连续性）只适合规范类文档；指南、问答、报告里条文号多是引用，跳号是正常的，不要加。
 - **文本页大图**（`--figures`）：默认 `crop` 按外接框裁出原图，插在 `result.md` 对应页的位置；`cloud` 再把裁图交 MinerU
   识别图中文字（标注"区域识别，未经核对"），只处理图的区域，不重识别整页。原文件不在白名单时裁图同样不上传。

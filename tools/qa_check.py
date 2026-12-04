@@ -231,7 +231,11 @@ def scan_forbidden(text: str, needles: list[str], context: int = 8) -> list[dict
 CLAUSE_LINE_RE = re.compile(
     r"^\s*(?:#{1,6}\s*)?(?:[-*+]\s+)?(?:\*\*)?([1-9]\d?)\.(\d{1,2})\.(\d{1,3})(?:\*\*)?(?=[\s\u3000\u4e00-\u9fff]|$)"
 )
-EXPLANATION_RE = re.compile(r"^\s*(?:#{1,6}\s*)?条\s*文\s*说\s*明\s*$")
+# "条文说明"分隔标题：单独的"条文说明"，以及"附：条文说明""《××规范》GB 55037-2022 条文说明"这类写法
+EXPLANATION_RE = re.compile(
+    r"^\s*(?:#{1,6}\s*)?(?:\*\*)?\s*(?:附\s*[:：]?\s*)?(?:《[^》]{1,40}》\s*)?"
+    r"(?:[A-Z]{1,5}(?:/[A-Z])?\s*\d{2,6}(?:\s*[-—–]\s*\d{2,4})?\s*)?条\s*文\s*说\s*明\s*(?:\*\*)?\s*$"
+)
 TOC_LINE_RE = re.compile(r"(?:…{2,}|·{3,}|\.{4,})\s*\(?\d*\)?\s*$")
 
 

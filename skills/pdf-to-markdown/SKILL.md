@@ -48,6 +48,8 @@ python $REPO/tools/pipeline.py run 文件.pdf -o 任务目录 --headings --claus
   汇报 `critical` 列表，不要只报召回率。
 - 本机有 MinerU 4.x 时：先 `mineru server start`，再 `--ocr-engine local`（或 `resume 任务目录 --ocr-engine local`）。
   不要自己调用 `mineru parse --remote`：那会上传到官方远程服务，绕过白名单。
+  文件不在云白名单内时，先 `mineru config get parse_server.remote.url` 记下原值，再设为 `http://127.0.0.1:9` 并
+  `mineru server restart`，处理完恢复原值。不确定时先问用户。
 - `--clauses` 只给规范类文档加；指南、问答类文档的条文号多是引用，跳号不是错误。
 - 云端处理：`--ocr-engine cloud`（或 `resume 任务目录 --ocr-engine cloud`），白名单规则同第 2 节。
 - 退出码：0 complete；1 参数错误；2 partial；3 failed；4 complete 但需复核。
