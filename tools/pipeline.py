@@ -616,6 +616,14 @@ class Job:
         if bad:
             report["review_items"].append({"kind": "content_coverage", "pages": sorted(bad),
                                            "detail": "原文字层的内容在结果中找不到（见 review.html / ledger.json）"})
+        exact = ls.get("ocr_layer_exact_match")
+        if exact is not None:
+            for item in report["review_items"]:
+                if item["kind"] == "confirm_forced_ocr":
+                    item["ocr_layer_exact_match"] = exact
+                    item["detail"] += (f"。与旧 OCR 层逐句完全一致 {exact:.0%}："
+                                       + ("接近 100%，可能沿用了旧层，务必抽查" if exact >= 0.97 else
+                                          "明显低于 100%，说明是重新识别的；仍需抽查准确性"))
         if ls.get("empty_in_result_pages"):
             report["review_items"].append({"kind": "pages_empty_in_result", "pages": ls["empty_in_result_pages"],
                                            "detail": "扫描页在结果中没有任何文字（可能漏识别，也可能是插图页）"})

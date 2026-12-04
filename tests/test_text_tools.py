@@ -285,3 +285,9 @@ def test_loose_explanation_heading():
     body = "1.0.1 甲\n1.0.2 乙\n"
     assert check_clauses(body + "建筑防火通用规范 条文说明\n" + body)["sections"] == 2
     assert check_clauses(body + "> **GB 55037—2022 条文说明（附）**\n" + body)["sections"] == 2
+
+
+def test_gaps_in_explanation_part_are_not_problems():
+    main = "1.0.1 甲\n1.0.2 乙\n1.0.3 丙\n2.0.1 丁\n2.0.2 戊\n"
+    r = check_clauses(main + "条文说明\n1.0.1 说明\n1.0.3 说明\n2.0.2 说明\n")
+    assert r["gaps"] == [] and r["gaps_in_explanation"] == ["1.0.2", "2.0.1"]

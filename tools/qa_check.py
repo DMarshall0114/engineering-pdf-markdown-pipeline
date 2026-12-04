@@ -253,6 +253,7 @@ def check_clauses(text: str) -> dict:
     """检查行首 x.y.z 条文编号是否在每节内从 1 起连续递增。
 
     "条文说明"之后编号会重新开始，分段检查；目录行（带引导线）和表格行不计。
+    条文说明只解释部分条文，其中的跳号放在 gaps_in_explanation，不计入 gaps。
     只是线索：规范本身偶尔也会跳号（如删除条文），断点需对照原页核实。
     """
     parts: list[list[tuple[int, tuple[int, int, int]]]] = [[]]
@@ -279,7 +280,10 @@ def check_clauses(text: str) -> dict:
     out_of_order: list[str] = []
     total = 0
     first = last = None
-    for part in parts:
+    explained_gaps: list[str] = []
+    for idx, part in enumerate(parts):
+        # 正文之后的部分（条文说明）只解释部分条文，跳号是正常的：单独列出，不算问题
+        part_gaps = gaps if idx == 0 or not parts[0] else explained_gaps
         seen: dict[tuple[int, int], int] = {}
         used: set[tuple[int, int, int]] = set()
         for ln, num in part:
@@ -297,7 +301,7 @@ def check_clauses(text: str) -> dict:
                 out_of_order.append(f"{label} (L{ln})")
                 continue
             for missing in range(prev + 1, z):
-                gaps.append(f"{num[0]}.{num[1]}.{missing}")
+                part_gaps.append(f"{num[0]}.{num[1]}.{missing}")
             seen[key] = z
 
     def fmt(n: tuple[int, int, int] | None) -> str | None:
@@ -305,7 +309,7 @@ def check_clauses(text: str) -> dict:
 
     return {"clauses": total, "first": fmt(first), "last": fmt(last), "gaps": gaps,
             "duplicates": duplicates, "out_of_order": out_of_order, "sections": len(parts),
-            "restarts_detected": restarts}
+            "restarts_detected": restarts, "gaps_in_explanation": explained_gaps}
 
 
 def compare_numbers(text: str, reference: str) -> dict:

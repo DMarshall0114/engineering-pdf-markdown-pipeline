@@ -223,6 +223,7 @@ def build_ledger(*, plan: dict, segments: list[dict], states: dict[str, dict], r
     source_counts: Counter = Counter(piece for no in checkable for piece, _ in chunks(layer_of(no)))
 
     sections = page_sections(result_text)
+    layer_pieces = [0, 0]  # 旧 OCR 层句段总数、在结果中原样出现的数
 
     pages_out = []
     for p in sorted(plan.get("pages", []), key=lambda x: x["page"]):
@@ -257,6 +258,12 @@ def build_ledger(*, plan: dict, segments: list[dict], states: dict[str, dict], r
                 elif cls == "scan_ocr_layer":
                     ref = cjk_count(layer_of(no))
                     entry["layer_cjk"] = ref
+                    pieces = [pc for pc, _ in chunks(layer_of(no))]
+                    if pieces:  # 与旧 OCR 层逐句完全一致的比例：明显低于 100% 说明是重新识别的
+                        sec_norm = normalize(sec[2])
+                        entry["layer_exact"] = round(sum(pc in sec_norm for pc in pieces) / len(pieces), 3)
+                        layer_pieces[0] += len(pieces)
+                        layer_pieces[1] += sum(pc in sec_norm for pc in pieces)
                     if ref >= COUNT_MIN_CJK:
                         ratio = got / ref
                         entry["cjk_ratio"] = round(ratio, 2)
@@ -304,6 +311,7 @@ def build_ledger(*, plan: dict, segments: list[dict], states: dict[str, dict], r
             "lost_pages": pick("lost"), "incomplete_pages": pick("incomplete"),
             "unverified_pages": pick("unverified"), "not_converted_pages": pick("not_converted"),
             "empty_in_result_pages": [e["page"] for e in pages_out if e.get("empty_in_result")],
+            "ocr_layer_exact_match": round(layer_pieces[1] / layer_pieces[0], 3) if layer_pieces[0] else None,
             "figures_not_recognized": sum(1 for e in pages_out for f in e.get("figures", [])
                                           if f["status"] != "recognized"),
             "figures_recognized": sum(1 for e in pages_out for f in e.get("figures", [])

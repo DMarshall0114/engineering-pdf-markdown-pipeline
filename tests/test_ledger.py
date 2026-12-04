@@ -155,6 +155,10 @@ def test_scanned_pages_with_markers_checked_by_count_and_spot_checked(samples, t
     rep = json.loads((job / "report.json").read_text(encoding="utf-8"))
     kinds = {i["kind"] for i in rep["review_items"]}
     assert {"content_coverage", "pages_empty_in_result", "confirm_forced_ocr"} <= kinds
+    assert p1["layer_exact"] == 1.0  # 第 1 页原样照搬了旧层
+    item = [i for i in rep["review_items"] if i["kind"] == "confirm_forced_ocr"][0]
+    assert item["ocr_layer_exact_match"] == led["summary"]["ocr_layer_exact_match"]
+    assert "逐句完全一致" in item["detail"]
 
 
 def test_review_spot_checks_unverified_pages():
