@@ -100,3 +100,16 @@ def test_unconverted_segment_shown_once(samples, tmp_path, monkeypatch):
     picked = review_html.pick_pages(ledger)
     assert [p["page"] for p in picked] == [4]  # 未转换段只放第一页
     assert Path(job / "review.html").exists()
+
+
+def test_every_backend_has_text_and_render(samples, backend):
+    from _pdfbackend import open_pdf
+
+    doc = open_pdf(samples["spec_unique"], backend)
+    try:
+        assert unique_clause(2, 3)[:10] in doc.text(1).replace("\n", "")
+        png = doc.render_png(0, 1.0)
+        assert png[:8] == b"\x89PNG\r\n\x1a\n"
+        assert review_html._png_size(png)[0] > 500  # A4 宽 595pt
+    finally:
+        doc.close()

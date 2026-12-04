@@ -156,6 +156,14 @@ class _MuPdfDoc:
             content_bytes=content_bytes, paths_counted=paths_counted, image_boxes=boxes,
         )
 
+    def text(self, index: int) -> str:
+        """只取文字层（不统计路径、图片），比 page() 轻得多。"""
+        return self._doc[index].get_text("text") or ""
+
+    def render_png(self, index: int, zoom: float = 1.5) -> bytes:
+        pix = self._doc[index].get_pixmap(matrix=self._fitz.Matrix(zoom, zoom))
+        return pix.tobytes("png")
+
     def close(self) -> None:
         self._doc.close()
 
