@@ -169,3 +169,11 @@ def test_review_spot_checks_unverified_pages():
     assert picked[0]["page"] > 1 and picked[-1]["page"] < 100  # 均匀分布，不扎堆
     html = review_html.page_card(picked[0], None, ["x"] * 2000)
     assert "抽查" in html and "result.md 第" in html
+
+
+def test_spot_check_prefers_pages_most_different_from_old_layer():
+    pages = [{"page": n, "cls": "scan_ocr_layer", "status": "unverified", "result_lines": [n, n],
+              "layer_exact": 0.9} for n in range(1, 51)]
+    pages[29]["layer_exact"], pages[41]["layer_exact"] = 0.41, 0.55
+    picked = [p["page"] for p in review_html.pick_pages({"pages": pages})]
+    assert len(picked) == 5 and {30, 42} <= set(picked)

@@ -25,7 +25,8 @@ from typing import Any
 from _compat import ensure_utf8_stdio
 
 MAX_PAGES = 30
-SPOT_CHECK = 5  # 扫描件无法自动核对时，均匀抽查的页数
+SPOT_CHECK = 5  # 扫描件无法自动核对时的抽查页数
+SPOT_WORST = 2  # 其中优先给与旧 OCR 层差异最大的页
 SPOT_LABEL = ' · <span class="warn">抽查：请对照原页核对编号、数字、单位、应/不应</span>'
 ZOOM = 1.5
 EXCERPT_MAX_LINES = 60
@@ -119,8 +120,15 @@ def pick_pages(ledger: dict, limit: int = MAX_PAGES) -> list[dict]:
             and e["page"] not in chosen]
     room = min(SPOT_CHECK, max(0, limit - len(picked)), len(pool))
     if room:
-        step = len(pool) / room
-        picked += [{**pool[int(i * step + step / 2)], "spot_check": True} for i in range(room)]
+        # 先挑与旧 OCR 层差异最大的页（旧层错得多，或这次识别出了错），再均匀补足
+        worst = sorted((e for e in pool if e.get("layer_exact") is not None), key=lambda e: e["layer_exact"])
+        spots = {e["page"]: e for e in worst[:min(SPOT_WORST, room)]}
+        rest = [e for e in pool if e["page"] not in spots]
+        need = room - len(spots)
+        if need and rest:
+            step = len(rest) / need
+            spots.update({e["page"]: e for e in (rest[int(i * step + step / 2)] for i in range(need))})
+        picked += [{**e, "spot_check": True} for e in spots.values()]
     return sorted(picked, key=lambda e: e["page"])
 
 
@@ -159,6 +167,8 @@ def page_card(e: dict, img: dict | None, result_lines: list[str]) -> str:
     right = []
     if e.get("reason"):
         right.append(f"<p>{_e(e['reason'])}</p>")
+    if e.get("layer_exact") is not None:
+        right.append(f'<p class="muted">与旧 OCR 层逐句完全一致 {e["layer_exact"]:.0%}</p>')
     unrec = [f for f in e.get("figures", []) if f["status"] != "recognized"]
     if unrec:
         right.append(f'<p class="bad">{len(unrec)} 张大图的文字未识别（左图红框）：'
