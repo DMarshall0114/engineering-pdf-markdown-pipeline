@@ -25,6 +25,8 @@ from typing import Any
 from _compat import ensure_utf8_stdio
 
 MAX_PAGES = 30
+SPOT_CHECK = 5  # 扫描件无法自动核对时，均匀抽查的页数
+SPOT_LABEL = ' · <span class="warn">抽查：请对照原页核对编号、数字、单位、应/不应</span>'
 ZOOM = 1.5
 EXCERPT_MAX_LINES = 60
 STATUS_LABEL = {"output": "已输出", "incomplete": "部分缺失", "lost": "大部分缺失", "excluded": "已排除",
@@ -103,11 +105,23 @@ def pick_pages(ledger: dict, limit: int = MAX_PAGES) -> list[dict]:
                 continue
             seen_segs.add(e.get("segment"))
         unrec_fig = any(f["status"] != "recognized" for f in e.get("figures", []))
+        if e.get("empty_in_result"):
+            picked.append(e)
+            continue
         lost_block = any(b["status"] == "lost" for b in e.get("blocks", []))
         if e["status"] in order or unrec_fig or lost_block:
             picked.append(e)
     picked.sort(key=lambda e: (order.get(e["status"], 3), e["page"]))
-    return sorted(picked[:limit], key=lambda e: e["page"])
+    picked = picked[:limit]
+    # 无法自动核对的页（扫描件）：能在结果中定位的，均匀抽几页给人对照
+    chosen = {e["page"] for e in picked}
+    pool = [e for e in ledger.get("pages", []) if e["status"] == "unverified" and e.get("result_lines")
+            and e["page"] not in chosen]
+    room = min(SPOT_CHECK, max(0, limit - len(picked)), len(pool))
+    if room:
+        step = len(pool) / room
+        picked += [{**pool[int(i * step + step / 2)], "spot_check": True} for i in range(room)]
+    return sorted(picked, key=lambda e: e["page"])
 
 
 def _e(s: Any) -> str:
@@ -131,7 +145,8 @@ def page_card(e: dict, img: dict | None, result_lines: list[str]) -> str:
     cls = {"lost": "bad", "incomplete": "warn", "not_converted": "bad", "output": "ok"}.get(st, "muted")
     cov = f" · 覆盖率 {e['coverage']:.0%}" if e.get("coverage") is not None else ""
     head = (f'第 {e["page"]} 页 · {_e(e["cls"])} · {_e(e.get("segment") or "-")} · '
-            f'{_e(e.get("engine_used") or "-")} · <span class="{cls}">{STATUS_LABEL.get(st, st)}</span>{cov}')
+            f'{_e(e.get("engine_used") or "-")} · <span class="{cls}">{STATUS_LABEL.get(st, st)}</span>{cov}'
+            + (SPOT_LABEL if e.get("spot_check") else ""))
     left = '<div class="page"><p class="muted" style="padding:8px">（未能渲染原页）</p></div>'
     if img:
         boxes = "".join(

@@ -49,6 +49,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -220,6 +221,24 @@ def extract_cloud(job: Job, sid: str, seg: dict) -> dict:
     return res
 
 
+_MINERU_PAGE_RE = re.compile(r"<!--\s*page\s+(\d+)\s+of\s+\d+\s*-->", re.IGNORECASE)
+
+
+def normalize_page_markers(text: str, start: int, end: int) -> tuple[str, int]:
+    """MinerU 4.x 的 `<!-- page N of M -->` → 流水线统一的 `<!-- page N -->`（原 PDF 页码）。
+
+    页码落在页段范围外时按页段内相对页码换算（start-1 偏移）。返回 (文本, 标记数)。
+    有了逐页标记，大图能插回对应页，台账能逐页核对，复核页能按页对照。
+    """
+    nums = [int(m.group(1)) for m in _MINERU_PAGE_RE.finditer(text)]
+    if not nums:
+        return text, 0
+    offset = 0
+    if min(nums) < start or max(nums) > end:
+        offset = start - 1
+    return _MINERU_PAGE_RE.sub(lambda m: f"<!-- page {int(m.group(1)) + offset} -->", text), len(nums)
+
+
 def mineru_cmd(opts: dict) -> list[str] | None:
     """本地 MinerU 4.x 命令行（`mineru parse`）。可用 --mineru-cmd 指定路径。"""
     exe = opts.get("mineru_cmd") or shutil.which("mineru")
@@ -243,7 +262,7 @@ def extract_local(job: Job, sid: str, seg: dict) -> dict:
     out = work / f"{sid}.md"
     wait = int(opts.get("mineru_wait") or 3600)
     argv = cmd + ["parse", job.manifest["source"]["path"], "--pages", f"{seg['start']}-{seg['end']}",
-                  "--tier", opts.get("mineru_tier") or "basic", "--format", "markdown", "--no-marker",
+                  "--tier", opts.get("mineru_tier") or "basic", "--format", "markdown",
                   "--wait", str(wait), "-o", str(out)]
     assert "--remote" not in argv
     code, log = run_text(argv, timeout=wait + 120)
@@ -252,7 +271,8 @@ def extract_local(job: Job, sid: str, seg: dict) -> dict:
         tail = " ".join(log.strip().splitlines()[-3:])[:300]
         hint = "；本地服务未运行时先执行 mineru server start" if "server" in log.lower() or "服务" in log else ""
         return {"status": FAILED, "error": f"mineru parse 退出码 {code}：{tail}{hint}"}
-    return {"status": DONE, "engine_used": "mineru-local", "text": out.read_text(encoding="utf-8")}
+    text, marked = normalize_page_markers(out.read_text(encoding="utf-8"), seg["start"], seg["end"])
+    return {"status": DONE, "engine_used": "mineru-local", "text": text, "page_markers": marked}
 
 
 def extract_manual(job: Job, sid: str, seg: dict) -> dict:
@@ -596,6 +616,9 @@ class Job:
         if bad:
             report["review_items"].append({"kind": "content_coverage", "pages": sorted(bad),
                                            "detail": "原文字层的内容在结果中找不到（见 review.html / ledger.json）"})
+        if ls.get("empty_in_result_pages"):
+            report["review_items"].append({"kind": "pages_empty_in_result", "pages": ls["empty_in_result_pages"],
+                                           "detail": "扫描页在结果中没有任何文字（可能漏识别，也可能是插图页）"})
         if ls["blocks_lost"]:
             report["review_items"].append({"kind": "engine_blocks_lost",
                                            "detail": f"引擎识别出的 {ls['blocks_lost']} 个块未进入结果"})

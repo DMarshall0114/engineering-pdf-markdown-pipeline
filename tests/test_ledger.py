@@ -127,3 +127,41 @@ def test_unique_text_moved_far_away_counts_as_present():
     assert cov["coverage"] == 1.0 and cov["moved"] == len(uniq)
     dup = Counter({p: 2 for p in uniq})  # 同样的文字在原文别页也有：不能放宽
     assert page_coverage(page, Haystack(filler + "\n" + page), set(), dup)["coverage"] == 0.0
+
+
+def test_scanned_pages_with_markers_checked_by_count_and_spot_checked(samples, tmp_path, monkeypatch):
+    """扫描件 + 带页码标记的结果：OCR 层页按汉字数比，空页列出，复核页均匀抽查。"""
+    from _pdfbackend import open_pdf
+
+    doc = open_pdf(samples["scan_ocr"])
+    layers = [doc.text(i) for i in range(doc.page_count)]
+    doc.close()
+
+    def engine(job, sid, seg):
+        pages = ["<!-- page 1 of 3 -->\n" + layers[0],  # 字数与旧层相当
+                 "<!-- page 2 of 3 -->\n" + layers[1][: len(layers[1]) // 4],  # 只剩四分之一
+                 "<!-- page 3 of 3 -->\n"]  # 空
+        text, _ = pl.normalize_page_markers("\n".join(pages), seg["start"], seg["end"])
+        return {"status": "done", "engine_used": "mineru-local", "text": text}
+
+    monkeypatch.setitem(pl.ENGINES, "local", engine)
+    job = tmp_path / "j"
+    pl.main(["run", samples["scan_ocr"], "-o", str(job), "--ocr-engine", "local"])
+    led = json.loads((job / "ledger.json").read_text(encoding="utf-8"))
+    p1, p2, p3 = led["pages"]
+    assert p1["status"] == "output" and "按汉字数核对" in p1["reason"] and p1["result_lines"]
+    assert p2["status"] == "lost" and p2["cjk_ratio"] < 0.4
+    assert p3.get("empty_in_result") and led["summary"]["empty_in_result_pages"] == [3]
+    rep = json.loads((job / "report.json").read_text(encoding="utf-8"))
+    kinds = {i["kind"] for i in rep["review_items"]}
+    assert {"content_coverage", "pages_empty_in_result", "confirm_forced_ocr"} <= kinds
+
+
+def test_review_spot_checks_unverified_pages():
+    pages = [{"page": n, "cls": "scan", "status": "unverified", "result_lines": [n * 10, n * 10 + 5]}
+             for n in range(1, 101)]
+    picked = review_html.pick_pages({"pages": pages})
+    assert len(picked) == review_html.SPOT_CHECK and all(p["spot_check"] for p in picked)
+    assert picked[0]["page"] > 1 and picked[-1]["page"] < 100  # 均匀分布，不扎堆
+    html = review_html.page_card(picked[0], None, ["x"] * 2000)
+    assert "抽查" in html and "result.md 第" in html

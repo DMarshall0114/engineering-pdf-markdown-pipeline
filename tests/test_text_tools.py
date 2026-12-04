@@ -271,3 +271,17 @@ def test_clause_explanation_heading_variants():
         assert r["sections"] == 2 and not r["duplicates"], head
     r = check_clauses(body + "具体做法见本规范条文说明\n" + body)  # 句中提到不算分隔
     assert r["sections"] == 1 and len(r["duplicates"]) == 3
+
+
+def test_clause_restart_detected_without_heading():
+    body = "\n".join(f"{a}.0.{b} 条文" for a in (1, 2, 3) for b in (1, 2, 3)) + "\n"
+    r = check_clauses(body + "（某种未识别的说明标题）\n" + body)
+    assert r["sections"] == 2 and r["restarts_detected"] == 1 and not r["duplicates"]
+    r = check_clauses("1.0.1 甲\n1.0.2 乙\n1.0.1 重复\n")  # 不到一轮：仍是重号
+    assert r["duplicates"] == ["1.0.1 (L3)"]
+
+
+def test_loose_explanation_heading():
+    body = "1.0.1 甲\n1.0.2 乙\n"
+    assert check_clauses(body + "建筑防火通用规范 条文说明\n" + body)["sections"] == 2
+    assert check_clauses(body + "> **GB 55037—2022 条文说明（附）**\n" + body)["sections"] == 2

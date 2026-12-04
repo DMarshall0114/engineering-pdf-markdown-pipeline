@@ -194,7 +194,10 @@ if "SERVER_DOWN" in Path(__file__).read_text(encoding="utf-8").split("#FLAGS")[-
     sys.exit(1)
 out = Path(args[args.index("-o") + 1])
 pages = args[args.index("--pages") + 1]
-out.write_text(f"4.1.1 本地识别第{pages}页，净距不应小于0.6m。\n", encoding="utf-8")
+a, b = (int(x) for x in pages.split("-"))
+rel = "RELATIVE" in Path(__file__).read_text(encoding="utf-8").split("#FLAGS")[-1]
+body = "".join(f"<!-- page {p - a + 1 if rel else p} of 9 -->\n第{p}页内容\n" for p in range(a, b + 1))
+out.write_text(f"4.1.1 本地识别第{pages}页，净距不应小于0.6m。\n" + body, encoding="utf-8")
 #FLAGS
 '''
 
@@ -203,7 +206,7 @@ def _fake_mineru(tmp_path, monkeypatch, flags=""):
     import sys
 
     fake = tmp_path / "fake_mineru.py"
-    fake.write_text(FAKE_MINERU + flags + "\n", encoding="utf-8")
+    fake.write_text(FAKE_MINERU + "# " + flags + "\n", encoding="utf-8")
     monkeypatch.setattr(pl, "mineru_cmd", lambda opts: [sys.executable, str(fake)])
     return fake.with_suffix(".calls")
 
@@ -248,3 +251,19 @@ def test_local_mineru_missing_command(samples, tmp_path, no_odl, monkeypatch):
     job = tmp_path / "j"
     assert run("run", samples["scan"], "-o", job, "--ocr-engine", "local") == pl.EXIT_FAILED
     assert "未找到 mineru 命令" in report(job)["segments"][0]["error"]
+
+
+def test_local_mineru_page_markers_normalized(samples, tmp_path, no_odl, monkeypatch):
+    for flags in ("", "RELATIVE"):
+        _fake_mineru(tmp_path, monkeypatch, flags)
+        job = tmp_path / f"j{flags}"
+        assert run("run", samples["mixed"], "-o", job, "--ocr-engine", "local") == pl.EXIT_COMPLETE
+        seg = (job / "segments" / "s02_p4-7.md").read_text(encoding="utf-8")
+        assert "<!-- page 4 -->\n第4页内容" in seg and "<!-- page 7 -->\n第7页内容" in seg, flags
+        assert " of 9" not in seg
+        assert json.loads((job / "state.json").read_text(encoding="utf-8"))["segments"]["s02_p4-7"]["page_markers"] == 4
+
+
+def test_normalize_page_markers_absolute_when_in_range():
+    text, n = pl.normalize_page_markers("<!-- page 1 of 4 -->\na\n<!-- page 3 of 4 -->\nb", 1, 3)
+    assert n == 2 and text == "<!-- page 1 -->\na\n<!-- page 3 -->\nb"

@@ -134,6 +134,30 @@ def page_coverage(layer_text: str, hay: Haystack, excluded: set[str],
     return out
 
 
+COUNT_OK, COUNT_LOW, COUNT_HIGH, COUNT_MIN_CJK = 0.8, 0.4, 1.5, 50
+_CJK_RE = re.compile(r"[㐀-䶿一-鿿豈-﫿\U00020000-\U0002fa1f]")
+_PAGE_MARK_RE = re.compile(r"^<!-- page (\d+)[^>]*-->$")
+_SEGMENT_MARK_RE = re.compile(r"^<!-- s\d{2}_p\d+-\d+ · ")
+
+
+def cjk_count(s: str) -> int:
+    return len(_CJK_RE.findall(_TAG_RE.sub(" ", s)))
+
+
+def page_sections(result_text: str) -> dict[int, tuple[int, int, str]]:
+    """按 `<!-- page N -->` 标记切出各页在 result.md 中的 (起始行, 结束行, 文本)。到下一页或下一页段为止。"""
+    lines = result_text.split("\n")
+    out: dict[int, tuple[int, int, str]] = {}
+    cur, start = None, 0
+    for i, line in enumerate(lines + ["<!-- s00_p0-0 · end"], 1):
+        m = _PAGE_MARK_RE.match(line)
+        if m or _SEGMENT_MARK_RE.match(line):
+            if cur is not None and cur not in out:
+                out[cur] = (start, i - 1, "\n".join(lines[start:i - 1]))
+            cur, start = (int(m.group(1)), i) if m else (None, 0)
+    return out
+
+
 def _status(cov: float | None) -> str:
     if cov is None:
         return "unverified"
@@ -198,6 +222,8 @@ def build_ledger(*, plan: dict, segments: list[dict], states: dict[str, dict], r
     checkable = [p["page"] for p in plan.get("pages", []) if p["cls"] in COVERAGE_CLASSES]
     source_counts: Counter = Counter(piece for no in checkable for piece, _ in chunks(layer_of(no)))
 
+    sections = page_sections(result_text)
+
     pages_out = []
     for p in sorted(plan.get("pages", []), key=lambda x: x["page"]):
         no, cls = p["page"], p["cls"]
@@ -220,6 +246,26 @@ def build_ledger(*, plan: dict, segments: list[dict], states: dict[str, dict], r
             entry["reason"] = {"scan_ocr_layer": "旧 OCR 层错字多，不作核对依据",
                                "scan": "无文字层", "garbled": "文字层是乱码",
                                "vector_only": "无文字层"}.get(cls, "无可比对的文字层")
+            sec = sections.get(no)
+            if sec:  # 结果带逐页标记（如本地 MinerU）：至少能定位，OCR 层页还能比字数
+                entry["result_lines"] = [sec[0], sec[1]]
+                got = cjk_count(sec[2])
+                entry["result_cjk"] = got
+                if not normalize(sec[2]):
+                    entry["empty_in_result"] = True
+                    entry["reason"] += "；结果中本页没有文字"
+                elif cls == "scan_ocr_layer":
+                    ref = cjk_count(layer_of(no))
+                    entry["layer_cjk"] = ref
+                    if ref >= COUNT_MIN_CJK:
+                        ratio = got / ref
+                        entry["cjk_ratio"] = round(ratio, 2)
+                        entry["status"] = ("output" if ratio >= COUNT_OK else
+                                           "incomplete" if ratio >= COUNT_LOW else "lost")
+                        entry["reason"] = (f"按汉字数核对：结果 {got} 字 / 旧 OCR 层 {ref} 字"
+                                           "（旧层错字多，只比数量，不比内容）")
+                        if ratio > COUNT_HIGH:
+                            entry["reason"] += "；结果明显多于原页，可能串页或重复"
         if no in blocks_by_page:
             entry["blocks"] = blocks_by_page[no]
             if entry["status"] == "unverified":
@@ -257,6 +303,7 @@ def build_ledger(*, plan: dict, segments: list[dict], states: dict[str, dict], r
             "pages": len(pages_out), "by_status": counts,
             "lost_pages": pick("lost"), "incomplete_pages": pick("incomplete"),
             "unverified_pages": pick("unverified"), "not_converted_pages": pick("not_converted"),
+            "empty_in_result_pages": [e["page"] for e in pages_out if e.get("empty_in_result")],
             "figures_not_recognized": sum(1 for e in pages_out for f in e.get("figures", [])
                                           if f["status"] != "recognized"),
             "figures_recognized": sum(1 for e in pages_out for f in e.get("figures", [])

@@ -239,6 +239,16 @@ EXPLANATION_RE = re.compile(
 TOC_LINE_RE = re.compile(r"(?:…{2,}|·{3,}|\.{4,})\s*\(?\d*\)?\s*$")
 
 
+RESTART_MIN_CLAUSES = 5
+
+
+def _explanation_heading(line: str) -> bool:
+    """宽松兜底：去掉标记后不超过 40 字、含"条文说明"、不像句子（无句读、不是"见/按……条文说明"）。"""
+    t = re.sub(r"[#*>\s]", "", line)
+    return ("条文说明" in t and len(t) <= 40 and not re.search(r"[。，；：]", t)
+            and not re.search(r"[见按详参照](?:本规范|本标准)?条文说明", t))
+
+
 def check_clauses(text: str) -> dict:
     """检查行首 x.y.z 条文编号是否在每节内从 1 起连续递增。
 
@@ -246,15 +256,23 @@ def check_clauses(text: str) -> dict:
     只是线索：规范本身偶尔也会跳号（如删除条文），断点需对照原页核实。
     """
     parts: list[list[tuple[int, tuple[int, int, int]]]] = [[]]
+    opening: tuple[int, int, int] | None = None
+    restarts = 0
     for ln, line in enumerate(text.split("\n"), 1):
-        if EXPLANATION_RE.match(line):
+        if EXPLANATION_RE.match(line) or _explanation_heading(line):
             parts.append([])
             continue
         if line.lstrip().startswith("|") or TOC_LINE_RE.search(line):
             continue
         m = CLAUSE_LINE_RE.match(line)
         if m:
-            parts[-1].append((ln, (int(m.group(1)), int(m.group(2)), int(m.group(3)))))
+            num = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            opening = opening or num
+            # 标题没认出来时的兜底：编号走过一轮后又从全文第一条（如 1.0.1）重新开始 → 条文说明等新部分
+            if num == opening and len(parts[-1]) >= RESTART_MIN_CLAUSES:
+                parts.append([])
+                restarts += 1
+            parts[-1].append((ln, num))
 
     gaps: list[str] = []
     duplicates: list[str] = []
@@ -286,7 +304,8 @@ def check_clauses(text: str) -> dict:
         return f"{n[0]}.{n[1]}.{n[2]}" if n else None
 
     return {"clauses": total, "first": fmt(first), "last": fmt(last), "gaps": gaps,
-            "duplicates": duplicates, "out_of_order": out_of_order, "sections": len(parts)}
+            "duplicates": duplicates, "out_of_order": out_of_order, "sections": len(parts),
+            "restarts_detected": restarts}
 
 
 def compare_numbers(text: str, reference: str) -> dict:
