@@ -27,6 +27,10 @@
   `cloud` 把裁图合成 PDF 交 MinerU 强制 OCR，文字以"区域识别，未经核对"引用块插在图下。原文件不过白名单/命中排除名单时裁图不上传。
   已识别的图 `resume` 时不重复上传；台账与复核页显示每张图的状态。
 - **_pdfbackend**：`render_png()` 支持 `clip`（可视页面坐标，两个后端一致）。
+- **pipeline `--ocr-engine local`**：调用本机 MinerU 4.x 的 `mineru parse <pdf> --pages a-b --tier <档位> --wait <秒>`，
+  只传该页段（默认只解析前 10 页的坑已避开），从不加 `--remote`；服务未启动时该段失败并提示 `mineru server start`，
+  `resume` 可重试。新增 `--mineru-cmd`、`--mineru-tier`（默认 basic）、`--mineru-wait`（默认 3600 秒），`resume` 可覆盖。
+  4.x 的 parse 无强制 OCR 选项：含隐形 OCR 层的扫描页列入 `confirm_forced_ocr` 复核项。
 - **classify**：文本页上近乎整页（≥85%）、且在 ≥3 页并占文本页一半以上的同一位置重复出现的图，判为页面背景/水印，
   不再列入 figures（结果新增 `background_figures`）。来自 Mac 实测：某电子版规范每页一张整页底图，被当成 142 张"大图"。
   幻灯片每页同一位置的插图不到整页大小，不受影响。

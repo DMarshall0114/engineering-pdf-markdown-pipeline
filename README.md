@@ -69,6 +69,9 @@ python tools/pipeline.py status jobs/规范     # 只看结论
 - **退出码**：0 complete；1 参数/任务目录错误；2 partial；3 failed；4 complete 但需复核（`--strict`）。
 - **扫描/图纸页段**默认 `--ocr-engine manual`：报告会写明把哪几页交给 MinerU 处理、结果存到 `inbox/<段ID>.md`，再 `resume`；
   `--ocr-engine cloud` 调用 `mineru_cloud.py`，白名单与强制 OCR 规则不变，被拒绝的段不会反复重试。
+- `--ocr-engine local`：本机 MinerU 4.x（`mineru parse --pages a-b --tier basic`），走本地服务、**不加 `--remote`**，
+  需先 `mineru server start`。它没有强制 OCR 选项，含隐形 OCR 层的扫描页会列入复核项，请抽查确认是重新识别的结果。
+- `--clauses`（条文编号连续性）只适合规范类文档；指南、问答、报告里条文号多是引用，跳号是正常的，不要加。
 - **文本页大图**（`--figures`）：默认 `crop` 按外接框裁出原图，插在 `result.md` 对应页的位置；`cloud` 再把裁图交 MinerU
   识别图中文字（标注"区域识别，未经核对"），只处理图的区域，不重识别整页。原文件不在白名单时裁图同样不上传。
 - 原文件变了，`resume` 会拒绝续跑。下面的单个脚本仍可独立使用。

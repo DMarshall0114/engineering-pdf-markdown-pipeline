@@ -30,6 +30,8 @@ pipeline.py - 统一入口：探测 → 分段转换 → 合并 → 后处理 �
     mineru-ocr / -layout...   --ocr-engine manual（默认）：标记 awaiting_input，提示把外部工具
                               （MinerU 图形版/本地 CLI）的结果放进 inbox/；
                               --ocr-engine cloud：调用 mineru_cloud.py（白名单、强制 OCR 规则不变）
+                              --ocr-engine local：本机 MinerU 4.x（mineru parse --pages，走本地服务，
+                              不加 --remote；需先 mineru server start；无强制 OCR 选项，OCR 层页列入复核）
 
 结论：
     complete  所有页段都有结果，后处理与质检已执行
@@ -47,6 +49,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
 import time
 from collections.abc import Callable
@@ -217,6 +220,41 @@ def extract_cloud(job: Job, sid: str, seg: dict) -> dict:
     return res
 
 
+def mineru_cmd(opts: dict) -> list[str] | None:
+    """本地 MinerU 4.x 命令行（`mineru parse`）。可用 --mineru-cmd 指定路径。"""
+    exe = opts.get("mineru_cmd") or shutil.which("mineru")
+    return [exe] if exe else None
+
+
+def extract_local(job: Job, sid: str, seg: dict) -> dict:
+    """本机 MinerU 4.x：mineru parse <pdf> --pages a-b，走本地服务。绝不加 --remote（那是官方远程解析服务）。
+
+    需要先 `mineru server start`。MinerU 4.x 的 parse 没有"强制 OCR"选项：含隐形 OCR 层的扫描页
+    会列入复核项，请确认结果是重新识别的，而不是沿用原文字层。
+    """
+    from _compat import run_text
+
+    opts = job.manifest["options"]
+    cmd = mineru_cmd(opts)
+    if not cmd:
+        return {"status": FAILED, "error": "未找到 mineru 命令（MinerU 4.x）；可用 --mineru-cmd 指定路径"}
+    work = job.dir / "raw" / sid
+    work.mkdir(parents=True, exist_ok=True)
+    out = work / f"{sid}.md"
+    wait = int(opts.get("mineru_wait") or 3600)
+    argv = cmd + ["parse", job.manifest["source"]["path"], "--pages", f"{seg['start']}-{seg['end']}",
+                  "--tier", opts.get("mineru_tier") or "basic", "--format", "markdown", "--no-marker",
+                  "--wait", str(wait), "-o", str(out)]
+    assert "--remote" not in argv
+    code, log = run_text(argv, timeout=wait + 120)
+    (work / "mineru.log").write_text(" ".join(argv) + "\n\n" + log, encoding="utf-8")
+    if code != 0 or not out.exists():
+        tail = " ".join(log.strip().splitlines()[-3:])[:300]
+        hint = "；本地服务未运行时先执行 mineru server start" if "server" in log.lower() or "服务" in log else ""
+        return {"status": FAILED, "error": f"mineru parse 退出码 {code}：{tail}{hint}"}
+    return {"status": DONE, "engine_used": "mineru-local", "text": out.read_text(encoding="utf-8")}
+
+
 def extract_manual(job: Job, sid: str, seg: dict) -> dict:
     ocr_layer = any(p["cls"] == "scan_ocr_layer" for p in job.pages_in(seg))
     hint = (f"用 MinerU（图形版或本地 CLI，{seg['engine']}）处理{pages_label(seg)}，"
@@ -227,6 +265,7 @@ def extract_manual(job: Job, sid: str, seg: dict) -> dict:
 
 
 ENGINES: dict[str, Callable[[Job, str, dict], dict]] = {"fast": extract_fast, "cloud": extract_cloud,
+                                                        "local": extract_local,
                                                         "manual": extract_manual}
 
 
@@ -479,9 +518,12 @@ class Job:
                         detail += "（原图已裁出插入结果，见 assets/figures/）"
                     report["review_items"].append({"kind": "figures_not_recognized", "segment": seg["id"],
                                                    "pages": sorted({f["page"] for f in unrec}), "detail": detail})
-            if st.get("engine_used") == "manual" and any(p["cls"] == "scan_ocr_layer" for p in self.pages_in(seg)):
+            if st.get("engine_used") in ("manual", "mineru-local") and any(
+                    p["cls"] == "scan_ocr_layer" for p in self.pages_in(seg)):
+                who = "人工处理" if st["engine_used"] == "manual" else "本地 MinerU（无强制 OCR 选项）"
                 report["review_items"].append({"kind": "confirm_forced_ocr", "segment": seg["id"],
-                                               "detail": "人工处理的段含隐形 OCR 层扫描页，请确认是强制 OCR 的结果"})
+                                               "detail": f"{who}的段含隐形 OCR 层扫描页，请抽查确认是重新识别的结果，"
+                                                         "不是沿用原文字层"})
             chk = st.get("checks") or {}
             if isinstance(chk.get("completeness_flagged_pages"), list) and chk["completeness_flagged_pages"]:
                 report["review_items"].append({"kind": "completeness", "segment": seg["id"],
@@ -638,10 +680,14 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("pdf")
     run.add_argument("-o", "--job-dir", help="任务目录（默认 ./<文件名>.job）")
     run.add_argument("--plan-only", action="store_true", help="只探测并写 plan.json")
-    run.add_argument("--ocr-engine", choices=["manual", "cloud"], default="manual",
+    run.add_argument("--ocr-engine", choices=["manual", "cloud", "local"], default="manual",
                      help="扫描/图纸页段的处理方式（默认 manual：等人工结果放入 inbox/）")
     run.add_argument("--figures", choices=["crop", "cloud", "off"], default="crop",
                      help="文本页大图：crop 裁图保留（默认）；cloud 再交云端识别图中文字；off 不处理")
+    run.add_argument("--mineru-cmd", help="本地 MinerU 4.x 的 mineru 命令路径（--ocr-engine local；默认在 PATH 中找）")
+    run.add_argument("--mineru-tier", default="basic", choices=["flash", "basic", "standard", "advanced"],
+                     help="本地 MinerU 解析档位（默认 basic）")
+    run.add_argument("--mineru-wait", type=int, default=3600, help="本地 MinerU 每段最长等待秒数（默认 3600）")
     run.add_argument("--config", help="mineru_cloud 的配置文件")
     run.add_argument("--backend", choices=["pymupdf", "pypdfium2"], help="强制 PDF 后端")
     run.add_argument("--no-fallback", action="store_true", help="OpenDataLoader 不可用时不退回文本层直抽")
@@ -656,8 +702,11 @@ def main(argv: list[str] | None = None) -> int:
 
     res = sub.add_parser("resume", help="继续未完成的任务（只处理未完成的页段，原文件变化时拒绝）")
     res.add_argument("job_dir")
-    res.add_argument("--ocr-engine", choices=["manual", "cloud"], help="改用另一种方式处理剩余页段")
+    res.add_argument("--ocr-engine", choices=["manual", "cloud", "local"], help="改用另一种方式处理剩余页段")
     res.add_argument("--figures", choices=["crop", "cloud", "off"], help="改变大图处理方式")
+    res.add_argument("--mineru-cmd", help="本地 MinerU 命令路径")
+    res.add_argument("--mineru-tier", choices=["flash", "basic", "standard", "advanced"], help="本地 MinerU 解析档位")
+    res.add_argument("--mineru-wait", type=int, help="本地 MinerU 每段最长等待秒数")
     res.add_argument("--retry-blocked", action="store_true", help="重试被白名单拒绝的页段（配置改过之后）")
     res.add_argument("--strict", action="store_true", default=None)
 
@@ -674,6 +723,7 @@ def main(argv: list[str] | None = None) -> int:
             pdf = Path(args.pdf)
             job_dir = Path(args.job_dir) if args.job_dir else Path(f"{pdf.stem}.job")
             options = {k: getattr(args, k) for k in ("plan_only", "ocr_engine", "figures", "config", "backend",
+                                                     "mineru_cmd", "mineru_tier", "mineru_wait",
                                                      "no_fallback",
                                                      "clean", "headings", "fix", "dict", "forbid", "clauses",
                                                      "no_frontmatter", "strict")}
@@ -704,6 +754,9 @@ def main(argv: list[str] | None = None) -> int:
             opts["ocr_engine"], changed = args.ocr_engine, True
         if args.figures and args.figures != opts.get("figures"):
             opts["figures"], changed = args.figures, True
+        for key in ("mineru_cmd", "mineru_tier", "mineru_wait"):
+            if getattr(args, key) is not None and getattr(args, key) != opts.get(key):
+                opts[key], changed = getattr(args, key), True
         if args.strict is not None and args.strict != opts.get("strict"):
             opts["strict"], changed = args.strict, True
         if opts.get("plan_only"):

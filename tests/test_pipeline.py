@@ -180,3 +180,71 @@ def test_all_awaiting_says_not_started(samples, tmp_path, no_odl):
     assert run("run", samples["scan"], "-o", job) == pl.EXIT_FAILED
     reasons = report(job)["reasons"]
     assert reasons[0].startswith("尚未开始转换") and "--ocr-engine cloud" in reasons[0]
+
+
+FAKE_MINERU = r'''
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+log = Path(__file__).with_suffix(".calls")
+with open(log, "a", encoding="utf-8") as f:
+    f.write(json.dumps(args, ensure_ascii=False) + "\n")
+if "SERVER_DOWN" in Path(__file__).read_text(encoding="utf-8").split("#FLAGS")[-1]:
+    print("错误: 本地 mineru 服务未运行。请先运行 'mineru server start'。")
+    sys.exit(1)
+out = Path(args[args.index("-o") + 1])
+pages = args[args.index("--pages") + 1]
+out.write_text(f"4.1.1 本地识别第{pages}页，净距不应小于0.6m。\n", encoding="utf-8")
+#FLAGS
+'''
+
+
+def _fake_mineru(tmp_path, monkeypatch, flags=""):
+    import sys
+
+    fake = tmp_path / "fake_mineru.py"
+    fake.write_text(FAKE_MINERU + flags + "\n", encoding="utf-8")
+    monkeypatch.setattr(pl, "mineru_cmd", lambda opts: [sys.executable, str(fake)])
+    return fake.with_suffix(".calls")
+
+
+def test_local_mineru_engine_pages_and_never_remote(samples, tmp_path, no_odl, monkeypatch):
+    calls = _fake_mineru(tmp_path, monkeypatch)
+    job = tmp_path / "j"
+    assert run("run", samples["mixed"], "-o", job, "--ocr-engine", "local") == pl.EXIT_COMPLETE
+    argv = [json.loads(x) for x in calls.read_text(encoding="utf-8").splitlines()]
+    assert len(argv) == 1 and argv[0][0] == "parse"
+    a = argv[0]
+    assert a[a.index("--pages") + 1] == "4-7" and a[a.index("--tier") + 1] == "basic"
+    assert "--remote" not in a
+    rep = report(job)
+    assert rep["segments"][1]["engine_used"] == "mineru-local"
+    assert "本地识别第4-7页" in (job / "result.md").read_text(encoding="utf-8")
+
+
+def test_local_mineru_server_down_then_resume(samples, tmp_path, no_odl, monkeypatch):
+    _fake_mineru(tmp_path, monkeypatch, "SERVER_DOWN")
+    job = tmp_path / "j"
+    assert run("run", samples["mixed"], "-o", job, "--ocr-engine", "local") == pl.EXIT_PARTIAL
+    err = report(job)["segments"][1]["error"]
+    assert "mineru server start" in err
+    _fake_mineru(tmp_path, monkeypatch)  # 服务起来了
+    assert run("resume", job) == pl.EXIT_COMPLETE
+
+
+def test_local_mineru_on_ocr_layer_pages_asks_to_confirm(samples, tmp_path, no_odl, monkeypatch):
+    _fake_mineru(tmp_path, monkeypatch)
+    job = tmp_path / "j"
+    assert run("run", samples["scan_ocr"], "-o", job) == pl.EXIT_FAILED  # 默认 manual：尚未开始
+    assert run("resume", job, "--ocr-engine", "local", "--mineru-tier", "standard") == pl.EXIT_COMPLETE
+    rep = report(job)
+    assert any(i["kind"] == "confirm_forced_ocr" and "本地 MinerU" in i["detail"] for i in rep["review_items"])
+    calls = json.loads((tmp_path / "fake_mineru.calls").read_text(encoding="utf-8").splitlines()[-1])
+    assert calls[calls.index("--tier") + 1] == "standard"
+
+
+def test_local_mineru_missing_command(samples, tmp_path, no_odl, monkeypatch):
+    monkeypatch.setattr(pl, "mineru_cmd", lambda opts: None)
+    job = tmp_path / "j"
+    assert run("run", samples["scan"], "-o", job, "--ocr-engine", "local") == pl.EXIT_FAILED
+    assert "未找到 mineru 命令" in report(job)["segments"][0]["error"]

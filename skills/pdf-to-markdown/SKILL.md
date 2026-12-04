@@ -46,6 +46,9 @@ python $REPO/tools/pipeline.py run 文件.pdf -o 任务目录 --headings --claus
   图中文字是"区域识别，未经核对"，图纸的尺寸与对象关系不能据此认定，汇报时照实说。
 - 用户给了金标准时：`python $REPO/tools/evaluate.py 任务目录 --expected 金标准.md --strict`，
   汇报 `critical` 列表，不要只报召回率。
+- 本机有 MinerU 4.x 时：先 `mineru server start`，再 `--ocr-engine local`（或 `resume 任务目录 --ocr-engine local`）。
+  不要自己调用 `mineru parse --remote`：那会上传到官方远程服务，绕过白名单。
+- `--clauses` 只给规范类文档加；指南、问答类文档的条文号多是引用，跳号不是错误。
 - 云端处理：`--ocr-engine cloud`（或 `resume 任务目录 --ocr-engine cloud`），白名单规则同第 2 节。
 - 退出码：0 complete；1 参数错误；2 partial；3 failed；4 complete 但需复核。
 - 下面各节是分步做法，排查问题或需要精细控制时用。
