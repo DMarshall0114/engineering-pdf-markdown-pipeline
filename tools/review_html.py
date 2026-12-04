@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""
+review_html.py - 生成静态 HTML 复核页：左边原页，右边提取结果，标出缺失、图片、质检问题
+
+只把"需要人看"的页放进来（缺失/部分缺失、未转换页段、含未识别大图的页），每页一张卡片：
+- 左：原页渲染图（assets/page-NNNN.png），未识别的大图用框标出；
+- 右：原文字层有、结果中找不到的句子；result.md 中对应位置的摘录（带行号）。
+顶部是结论、未完成原因、复核项、台账汇总和质检问题表。纯静态文件，无脚本、不联网，双击即可打开。
+
+由 pipeline.py 在每次 run/resume 结束时生成；也可单独对任务目录重建：
+
+    python tools/review_html.py jobs/规范
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import struct
+import sys
+from pathlib import Path
+from typing import Any
+
+from _compat import ensure_utf8_stdio
+
+MAX_PAGES = 30
+ZOOM = 1.5
+EXCERPT_MAX_LINES = 60
+STATUS_LABEL = {"output": "已输出", "incomplete": "部分缺失", "lost": "大部分缺失", "excluded": "已排除",
+                "not_converted": "未转换", "unverified": "无法自动核对"}
+
+CSS = """
+:root { --fg:#1f2328; --muted:#59636e; --bg:#fff; --card:#f6f8fa; --line:#d1d9e0;
+        --bad:#cf222e; --warn:#9a6700; --ok:#1a7f37; --mark:#fff8c5; }
+@media (prefers-color-scheme: dark) {
+  :root { --fg:#e6edf3; --muted:#9198a1; --bg:#0d1117; --card:#151b23; --line:#3d444d;
+          --bad:#ff7b72; --warn:#d29922; --ok:#3fb950; --mark:#3b2e00; } }
+* { box-sizing: border-box; }
+body { margin: 0 auto; max-width: 1400px; padding: 16px; font: 14px/1.6 system-ui, "PingFang SC",
+       "Microsoft YaHei", sans-serif; color: var(--fg); background: var(--bg); }
+h1 { font-size: 20px; margin: 0 0 4px; } h2 { font-size: 16px; margin: 28px 0 8px; }
+.muted { color: var(--muted); } .bad { color: var(--bad); } .warn { color: var(--warn); } .ok { color: var(--ok); }
+.verdict { font-size: 18px; font-weight: 600; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { border: 1px solid var(--line); padding: 4px 8px; text-align: left; vertical-align: top; }
+th { background: var(--card); }
+.card { border: 1px solid var(--line); border-radius: 8px; margin: 16px 0; overflow: hidden; }
+.card > header { background: var(--card); padding: 8px 12px; font-weight: 600; }
+.cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+@media (max-width: 900px) { .cols { grid-template-columns: 1fr; } }
+.page { position: relative; border-right: 1px solid var(--line); background: #fff; align-self: start; }
+.page img { display: block; width: 100%; height: auto; }
+.page .fig { position: absolute; border: 2px solid var(--bad); background: rgba(207,34,46,.08); }
+.side { padding: 8px 12px; min-width: 0; }
+pre { white-space: pre-wrap; word-break: break-all; background: var(--card); padding: 8px; margin: 4px 0;
+      font: 12px/1.5 ui-monospace, Consolas, monospace; max-height: 600px; overflow: auto; }
+.miss li { background: var(--mark); margin: 2px 0; padding: 0 4px; }
+ul { margin: 4px 0; padding-left: 20px; }
+nav a { margin-right: 8px; }
+"""
+
+
+def _png_size(data: bytes) -> tuple[int, int]:
+    w, h = struct.unpack(">II", data[16:24])
+    return w, h
+
+
+def render_pages(pdf: str, pages: list[int], assets: Path, backend: str | None) -> dict[int, dict]:
+    """渲染指定页到 assets/，返回 {页码: {file, w_pt, h_pt}}；渲染不了的页跳过（报告照常生成）。"""
+    out: dict[int, dict] = {}
+    if not pages:
+        return out
+    try:
+        from _pdfbackend import open_pdf
+
+        doc = open_pdf(pdf, backend)
+    except Exception:  # noqa: BLE001
+        return out
+    try:
+        assets.mkdir(parents=True, exist_ok=True)
+        for no in pages:
+            try:
+                data = doc.render_png(no - 1, ZOOM)
+            except Exception:  # noqa: BLE001 - 如 pypdfium2 无 Pillow
+                continue
+            name = f"page-{no:04d}.png"
+            (assets / name).write_bytes(data)
+            w, h = _png_size(data)
+            out[no] = {"file": f"assets/{name}", "w_pt": w / ZOOM, "h_pt": h / ZOOM}
+    finally:
+        doc.close()
+    return out
+
+
+def pick_pages(ledger: dict, limit: int = MAX_PAGES) -> list[dict]:
+    order = {"lost": 0, "incomplete": 1, "not_converted": 2}
+    seen_segs: set[str] = set()
+    picked = []
+    for e in ledger.get("pages", []):
+        if e["status"] == "not_converted":  # 未转换页段只放第一页，避免整段刷屏
+            if e.get("segment") in seen_segs:
+                continue
+            seen_segs.add(e.get("segment"))
+        if e["status"] in order or e.get("figures") or any(b["status"] == "lost" for b in e.get("blocks", [])):
+            picked.append(e)
+    picked.sort(key=lambda e: (order.get(e["status"], 3), e["page"]))
+    return sorted(picked[:limit], key=lambda e: e["page"])
+
+
+def _e(s: Any) -> str:
+    return html.escape(str(s), quote=True)
+
+
+def _excerpt(result_lines: list[str], span: list[int] | None) -> str:
+    if not span:
+        return '<p class="muted">结果中没有定位到本页内容。</p>'
+    a, b = span
+    b = min(b, a + EXCERPT_MAX_LINES - 1)
+    width = len(str(b))
+    body = "\n".join(f"{n:>{width}}│ {result_lines[n - 1]}" for n in range(a, b + 1) if n <= len(result_lines))
+    more = f'<p class="muted">（只显示前 {EXCERPT_MAX_LINES} 行，完整内容见 result.md 第 {span[0]}-{span[1]} 行）</p>' \
+        if span[1] > b else ""
+    return f'<p class="muted">result.md 第 {a}-{b} 行</p><pre>{_e(body)}</pre>{more}'
+
+
+def page_card(e: dict, img: dict | None, result_lines: list[str]) -> str:
+    st = e["status"]
+    cls = {"lost": "bad", "incomplete": "warn", "not_converted": "bad", "output": "ok"}.get(st, "muted")
+    cov = f" · 覆盖率 {e['coverage']:.0%}" if e.get("coverage") is not None else ""
+    head = (f'第 {e["page"]} 页 · {_e(e["cls"])} · {_e(e.get("segment") or "-")} · '
+            f'{_e(e.get("engine_used") or "-")} · <span class="{cls}">{STATUS_LABEL.get(st, st)}</span>{cov}')
+    left = '<div class="page"><p class="muted" style="padding:8px">（未能渲染原页）</p></div>'
+    if img:
+        boxes = "".join(
+            f'<div class="fig" title="未识别的大图" style="left:{f["bbox"][0] / img["w_pt"]:.2%};'
+            f'top:{f["bbox"][1] / img["h_pt"]:.2%};width:{(f["bbox"][2] - f["bbox"][0]) / img["w_pt"]:.2%};'
+            f'height:{(f["bbox"][3] - f["bbox"][1]) / img["h_pt"]:.2%}"></div>'
+            for f in e.get("figures", []))
+        left = (f'<div class="page"><img src="{_e(img["file"])}" alt="第 {e["page"]} 页原页" loading="lazy">'
+                f"{boxes}</div>")
+    right = []
+    if e.get("reason"):
+        right.append(f"<p>{_e(e['reason'])}</p>")
+    if e.get("figures"):
+        right.append(f'<p class="bad">{len(e["figures"])} 张大图的文字未识别（左图红框），需另行识别或人工补录。</p>')
+    if e.get("missing_samples"):
+        items = "".join(f"<li>{_e(x)}</li>" for x in e["missing_samples"])
+        right.append(f'<p><b>原文字层有、结果中找不到：</b></p><ul class="miss">{items}</ul>')
+    lost_blocks = [b for b in e.get("blocks", []) if b["status"] in ("lost", "incomplete")]
+    if lost_blocks:
+        items = "".join(f"<li>{_e(b['type'])} {_e(b.get('preview') or b.get('img') or '')}</li>" for b in lost_blocks)
+        right.append(f'<p><b>引擎识别出、但未进入结果的块：</b></p><ul class="miss">{items}</ul>')
+    if st == "not_converted":
+        pass
+    elif not e.get("chunks") and not e.get("result_lines"):
+        right.append('<p class="muted">本页文字层可核对的句子太少，未在结果中定位。</p>')
+    else:
+        right.append(_excerpt(result_lines, e.get("result_lines")))
+    return (f'<section class="card" id="p{e["page"]}"><header>{head}</header>'
+            f'<div class="cols">{left}<div class="side">{"".join(right)}</div></div></section>')
+
+
+def build_html(report: dict, ledger: dict, cards: list[tuple[int, str]], title: str) -> str:
+    st = report.get("status", "?")
+    vcls = {"complete": "ok", "partial": "warn", "failed": "bad"}[st] if st in ("complete", "partial", "failed") \
+        else "muted"
+    parts = [f"<h1>{_e(title)}</h1>",
+             f'<p class="verdict"><span class="{vcls}">{_e(st)}</span> · 需复核：'
+             f'{"<span class=warn>是</span>" if report.get("review_required") else "<span class=ok>否</span>"}</p>',
+             f'<p class="muted">{_e(report.get("finished_at", ""))} · 原文件 {_e(report.get("source", {}).get("file"))}'
+             f' · SHA-256 {_e(str(report.get("source", {}).get("sha256", ""))[:16])}…</p>']
+    if report.get("reasons"):
+        parts.append("<h2>未完成</h2><ul>" + "".join(f'<li class="bad">{_e(r)}</li>' for r in report["reasons"])
+                     + "</ul>")
+    if report.get("review_items"):
+        rows = "".join(f"<li>{_e(i.get('segment') or '')} {_e(i['detail'])}"
+                       + (f" · 页 {_e(i['pages'][:30])}" if i.get("pages") else "") + "</li>"
+                       for i in report["review_items"])
+        parts.append(f"<h2>复核项</h2><ul>{rows}</ul>")
+
+    s = ledger.get("summary", {})
+    if s:
+        rows = "".join(f"<tr><td>{STATUS_LABEL.get(k, k)}</td><td>{v}</td></tr>" for k, v in s["by_status"].items())
+        parts.append(f"<h2>内容台账（{s['pages']} 页）</h2><table><tr><th>状态</th><th>页数</th></tr>{rows}</table>")
+        extra = []
+        for key, label in (("lost_pages", "大部分缺失"), ("incomplete_pages", "部分缺失"),
+                           ("not_converted_pages", "未转换"), ("unverified_pages", "无法自动核对")):
+            if s.get(key):
+                links = " ".join(f'<a href="#p{n}">{n}</a>' for n in s[key][:200])
+                extra.append(f"<li>{label}：{links}</li>")
+        if s.get("figures_not_recognized"):
+            extra.append(f"<li>未识别的大图：{s['figures_not_recognized']} 张</li>")
+        if s.get("excluded_lines"):
+            extra.append(f"<li>清洗删除的行（水印/页眉）：{s['excluded_lines']} 行，不计入缺失</li>")
+        if extra:
+            parts.append(f"<ul>{''.join(extra)}</ul>")
+        parts.append(f'<p class="muted">说明：{_e(ledger.get("limits", ""))}</p>')
+
+    qa = report.get("qa") or {}
+    if qa.get("issue_groups"):
+        rows = "".join(
+            f"<tr><td>{_e(g['level'])}</td><td>{_e(g['match'])}</td><td>{_e(g['suggest'] or '')}</td>"
+            f"<td>{g['count']}</td><td>{_e(', '.join(f'L{n}' for n in g['lines']))}</td>"
+            f"<td>{_e(g['note'])}</td><td>{_e(g['context'])}</td></tr>" for g in qa["issue_groups"])
+        parts.append("<h2>质检问题（行号对应 result.md）</h2><table><tr><th>级别</th><th>命中</th><th>建议</th>"
+                     f"<th>次数</th><th>行</th><th>说明</th><th>上下文</th></tr>{rows}</table>")
+    cl = qa.get("clauses")
+    if cl and (cl["gaps"] or cl["duplicates"] or cl["out_of_order"]):
+        parts.append("<h2>条文编号</h2><ul>"
+                     + "".join(f"<li>{label} {len(cl[k])} 处：{_e(', '.join(cl[k][:60]))}</li>"
+                               for k, label in (("gaps", "跳号"), ("duplicates", "重号"), ("out_of_order", "乱序"))
+                               if cl[k]) + "</ul>")
+    fixed = (report.get("postprocess") or {}).get("fixed")
+    if fixed:
+        parts.append(f'<p>自动修正 {fixed} 处，逐处记录见 '
+                     '<a href="result.md.fixes.json">result.md.fixes.json</a>。</p>')
+
+    if cards:
+        nav = " ".join(f'<a href="#p{n}">{n}</a>' for n, _ in cards)
+        parts.append(f"<h2>需要看的页（{len(cards)}）</h2><nav>页：{nav}</nav>" + "".join(c for _, c in cards))
+    else:
+        parts.append('<h2>需要看的页</h2><p class="ok">台账没有发现缺失页或未识别的大图。</p>')
+    return ('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            f"<title>复核报告 · {_e(title)}</title><style>{CSS}</style></head><body>"
+            + "".join(parts) + "</body></html>\n")
+
+
+def write_review(job_dir: Path, report: dict, ledger: dict, pdf: str, backend: str | None = None,
+                 limit: int = MAX_PAGES) -> Path:
+    result = job_dir / "result.md"
+    result_lines = result.read_text(encoding="utf-8").split("\n") if result.exists() else []
+    picked = pick_pages(ledger, limit)
+    imgs = render_pages(pdf, [e["page"] for e in picked], job_dir / "assets", backend)
+    cards = [(e["page"], page_card(e, imgs.get(e["page"]), result_lines)) for e in picked]
+    out = job_dir / "review.html"
+    out.write_text(build_html(report, ledger, cards, report.get("source", {}).get("file", job_dir.name)),
+                   encoding="utf-8")
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="为任务目录重建静态 HTML 复核页")
+    ap.add_argument("job_dir")
+    ap.add_argument("--max-pages", type=int, default=MAX_PAGES, help=f"最多放多少页（默认 {MAX_PAGES}）")
+    args = ap.parse_args(argv)
+    ensure_utf8_stdio()
+    job = Path(args.job_dir)
+    try:
+        report = json.loads((job / "report.json").read_text(encoding="utf-8"))
+        ledger = json.loads((job / "ledger.json").read_text(encoding="utf-8"))
+        manifest = json.loads((job / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        print(f"错误: {e}", file=sys.stderr)
+        return 1
+    out = write_review(job, report, ledger, manifest["source"]["path"], manifest["options"].get("backend"),
+                       args.max_pages)
+    print(out)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

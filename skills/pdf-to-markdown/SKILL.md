@@ -38,6 +38,8 @@ python $REPO/tools/pipeline.py run 文件.pdf -o 任务目录 --headings --claus
 
 - 只看终端摘要和 `report.json`，不要读 `result.md` 全文：`status`、`review_required`、`reasons`（未完成的段与原因）、
   `review_items`（需核对的段/页）、`qa.issue_groups`。
+- 内容是否完整看 `report.json` 的 `ledger.by_status` 与 `content_coverage` 复核项；要看某页缺了什么，
+  读 `ledger.json` 里该页的 `missing_samples`（不要读整个 ledger）。`review.html` 是给人看的，Agent 不必打开。
 - `partial`：按 `reasons` 里的提示把扫描段交给 MinerU，结果存为 `任务目录/inbox/<段ID>.md`，再 `resume 任务目录`。
   不要自己编造缺失页段的内容，也不要把 `partial` 汇报成完成。
 - 云端处理：`--ocr-engine cloud`（或 `resume 任务目录 --ocr-engine cloud`），白名单规则同第 2 节。

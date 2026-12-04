@@ -13,6 +13,13 @@
   - 文本页段：OpenDataLoader（只送该页段，不送整本）；不可用时退回 PDF 文本层直抽并列入复核项（`--no-fallback` 关闭）。
   - 扫描/图纸页段：默认等待人工结果放入 `inbox/`；`--ocr-engine cloud` 调用 `mineru_cloud.py`，白名单拒绝的段默认不重试。
   - `--fix` 只改正文，不改 frontmatter；修改记录的行号对应最终 `result.md`。
+- **内容台账（ledger.py → `ledger.json`）**：逐页把原 PDF 文字层的句子与最终结果对照（去掉空白、标点、Markdown/HTML
+  标记后按页序窗口匹配，别处的重复句不能把丢掉的页"凑"回来），每页落到 output / incomplete / lost / excluded /
+  not_converted / unverified，并列出找不到的句子与结果行号。文本页大图记为 not_recognized；MinerU 云端结果按
+  `content_list.json` 逐块核对。缺失页进入 `review_items`（`content_coverage`）。只核对已发现的内容，局限写在台账里。
+- **静态复核页（review_html.py → `review.html`）**：只放需要人看的页，原页渲染图（未识别大图画框）与缺失句子、结果摘录左右对照，
+  外加结论、复核项、质检问题表；深浅色自适应，窄屏单栏。`python tools/review_html.py 任务目录` 可单独重建。
+- **_pdfbackend**：新增轻量的 `text()`（只取文字层）与 `render_png()`（pypdfium2 后端需要 Pillow，没有时复核页不配图）。
 - **qa_check**：`--fix` 记录每一处替换（行号、原文、新值、规则、上下文）。有 `-o` 时自动写 `<输出>.fixes.json`，
   也可用 `--fix-log` 指定路径；终端/JSON 报告新增按错词合并的 `fix_groups`，`--full` 附逐处明细 `fix_changes`。
 

@@ -20,6 +20,8 @@ pipeline.py - 统一入口：探测 → 分段转换 → 合并 → 后处理 �
     result.raw.md   按页码合并、未经后处理的稿子（保留作对照）
     result.md       最终结果（含溯源 frontmatter）；--fix 时另有 result.md.fixes.json
     report.json     结论：status、review_required、缺失页段、复核项、质检摘要
+    ledger.json     内容台账：逐页（及 MinerU 逐块）记录内容是否进入结果，缺了哪些句子
+    review.html     静态复核页：需要看的页左右对照（原页渲染图 | 缺失句子 + 结果摘录）
 
 页段引擎：
     opendataloader-fast       OpenDataLoader（需 Java 11+）；不可用时退回 PDF 文本层直抽，并列入复核项
@@ -142,7 +144,7 @@ def pdf_text_pages(src: str, start: int, end: int, backend: str | None = None) -
     try:
         parts = []
         for i in range(start - 1, end):
-            text = (doc.page(i).text or "").replace("\r\n", "\n").strip()
+            text = (doc.text(i) or "").replace("\r\n", "\n").strip()
             parts.append(f"<!-- page {i + 1} -->\n{text}" if text else f"<!-- page {i + 1}（无文本）-->")
     finally:
         doc.close()
@@ -207,7 +209,11 @@ def extract_cloud(job: Job, sid: str, seg: dict) -> dict:
     if not summary.get("markdown"):
         return {"status": FAILED, "error": "MinerU 结果中没有 Markdown"}
     text = (summary_path.parent / summary["markdown"]).read_text(encoding="utf-8")
-    return {"status": DONE, "engine_used": "mineru-cloud", "text": text, "checks": summary.get("checks", {})}
+    res = {"status": DONE, "engine_used": "mineru-cloud", "text": text, "checks": summary.get("checks", {})}
+    cl = next(iter(sorted(summary_path.parent.rglob("*content_list.json"))), None)
+    if cl:  # 带页码与坐标的块，内容台账逐块核对用
+        res["content_list"] = cl.relative_to(job.dir).as_posix()
+    return res
 
 
 def extract_manual(job: Job, sid: str, seg: dict) -> dict:
@@ -416,12 +422,13 @@ class Job:
                                                "detail": "MinerU 结果逐页字数明显少于原文字层"})
 
         # 后处理
-        text, post = merged, {}
+        text, post, removed_lines = merged, {}, []
         if opts.get("clean"):
             from clean_transcript import clean_text
 
             text, rep = clean_text(text, reflow_lines=True)
             post["clean"] = rep.as_dict()
+            removed_lines = rep.removed_lines
             if not rep.numbers_ok:
                 report["review_items"].append({"kind": "numbers_changed_by_clean",
                                                "detail": f"清洗后数字不一致：缺 {rep.missing_numbers[:20]}，"
@@ -472,12 +479,42 @@ class Job:
                 report["review_items"].append({"kind": "clause_breaks", "detail": f"条文跳号 {len(cl['gaps'])}、"
                                                f"重号 {len(cl['duplicates'])}、乱序 {len(cl['out_of_order'])}"})
         report["qa"] = qa
-        report["outputs"] = {"result": "result.md", "raw": "result.raw.md"}
+
+        # 内容台账：逐页核对原文字层是否进入结果
+        self._ledger = self.build_ledger(text, removed_lines)
+        ls = self._ledger["summary"]
+        bad = ls["lost_pages"] + ls["incomplete_pages"]
+        if bad:
+            report["review_items"].append({"kind": "content_coverage", "pages": sorted(bad),
+                                           "detail": "原文字层的内容在结果中找不到（见 review.html / ledger.json）"})
+        if ls["blocks_lost"]:
+            report["review_items"].append({"kind": "engine_blocks_lost",
+                                           "detail": f"引擎识别出的 {ls['blocks_lost']} 个块未进入结果"})
+        report["ledger"] = {k: ls[k] for k in ("by_status", "figures_not_recognized", "blocks_lost")}
+        report["outputs"] = {"result": "result.md", "raw": "result.raw.md", "ledger": "ledger.json",
+                             "review": "review.html"}
         if opts.get("fix"):
             report["outputs"]["fix_log"] = "result.md.fixes.json"
 
         status = "failed" if len(missing) == len(segs) else "partial" if missing else "complete"
         return self._finalize(report, status, log)
+
+    def build_ledger(self, result_text: str, removed_lines: list[str]) -> dict:
+        from _pdfbackend import open_pdf
+        from ledger import build_ledger
+
+        doc = None
+        try:
+            doc = open_pdf(self.manifest["source"]["path"], self.manifest["options"].get("backend"))
+            ledger = build_ledger(plan=self.plan, segments=self.plan.get("pipeline_segments", []),
+                                  states=self.state["segments"], result_text=result_text,
+                                  page_text=lambda no: doc.text(no - 1), removed_lines=removed_lines,
+                                  job_dir=self.dir)
+        finally:
+            if doc is not None:
+                doc.close()
+        write_json(self.dir / "ledger.json", ledger)
+        return ledger
 
     def _finalize(self, report: dict, status: str, log: Callable[[str], None]) -> dict:
         report["status"] = status
@@ -486,6 +523,14 @@ class Job:
         report["exit_code"] = {"failed": EXIT_FAILED, "partial": EXIT_PARTIAL}.get(
             status, EXIT_REVIEW if strict and report["review_required"] else EXIT_COMPLETE)
         write_json(self.dir / "report.json", report)
+        if getattr(self, "_ledger", None) is not None:
+            from review_html import write_review
+
+            try:
+                write_review(self.dir, report, self._ledger, self.manifest["source"]["path"],
+                             self.manifest["options"].get("backend"))
+            except Exception as e:  # noqa: BLE001 - 复核页只是辅助，生成失败不影响结论
+                log(f"  （复核页生成失败：{type(e).__name__}: {e}）")
         self.state["stages"]["finish"] = {"status": DONE, "result": status, "at": now()}
         self.save_state()
         print_summary(self.dir, report, log)
@@ -503,7 +548,8 @@ def print_summary(job_dir: Path, report: dict, log: Callable[[str], None]) -> No
         pages = f" 页 {it['pages'][:20]}" if it.get("pages") else ""
         log(f"  ? {where}{it['detail']}{pages}")
     if report.get("outputs"):
-        log(f"结果：{job_dir / report['outputs']['result']} | 报告：{job_dir / 'report.json'}")
+        log(f"结果：{job_dir / report['outputs']['result']} | 报告：{job_dir / 'report.json'}"
+            + (f" | 复核页：{job_dir / report['outputs']['review']}" if report["outputs"].get("review") else ""))
 
 
 # ------------------------------------------------------------------ CLI

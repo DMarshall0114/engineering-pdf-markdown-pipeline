@@ -55,7 +55,13 @@ python tools/pipeline.py status jobs/规范     # 只看结论
 ```
 探测 → 按页段转换 → 合并 → 后处理 → 质检 → 溯源 frontmatter，全部记录在任务目录里：
 `manifest.json`（原文件 SHA-256、选项、本机引擎版本）、`plan.json`、`state.json`（每段状态）、
-`result.raw.md`（未经后处理的对照稿）、`result.md`、`report.json`。
+`result.raw.md`（未经后处理的对照稿）、`result.md`、`report.json`，以及：
+- `ledger.json`（**内容台账**）：逐页把原文字层的句子与结果对照，每页落到 已输出 / 部分缺失 / 大部分缺失 /
+  已排除（空白页、被清洗删除的水印）/ 未转换 / 无法自动核对 之一，列出找不到的句子和结果中的行号范围；
+  文本页大图记为"图中文字未识别"；MinerU 云端结果按 `content_list.json` 逐块（文字/表格/图片）核对。
+  只能核对**已发现**的内容：无文字层扫描页上被版面检测漏掉的内容发现不了，需要抽页人工看。
+- `review.html`（**静态复核页**）：只放需要人看的页，左边原页渲染图（未识别的大图画框），右边缺失句子与结果摘录；
+  顶部是结论、复核项和质检问题表。无脚本、不联网，双击打开。可用 `python tools/review_html.py 任务目录` 单独重建。
 
 - **结论分三种**：`complete`（所有页段都有结果）、`partial`（有页段未完成，`result.md` 对应位置有醒目的缺失标记）、
   `failed`（无法交付）。另有独立的 `review_required`：引擎退回、图中文字未识别、禁用串、条文断点、形近字等需人工核对。
@@ -160,6 +166,8 @@ python tools/add_frontmatter.py out/规范.md --source 规范.pdf --classify-jso
 | 工具 | 作用 | 对应排坑条目 |
 |---|---|---|
 | [`tools/pipeline.py`](tools/pipeline.py) | 统一入口：任务目录、按页段转换、断点续跑、complete/partial/failed 结论与复核项 | 坑 1、3、11、17 |
+| [`tools/ledger.py`](tools/ledger.py) | 内容台账：逐页/逐块核对原文内容是否进入结果，列出缺失句子 | 坑 17 |
+| [`tools/review_html.py`](tools/review_html.py) | 静态 HTML 复核页：原页与结果左右对照 | — |
 | [`tools/doctor.py`](tools/doctor.py) | 环境自检：后端、引擎、Java、CLI、token、白名单 | 坑 19 |
 | [`tools/classify.py`](tools/classify.py) | 逐页探测与引擎路由，混排文档输出页段，文本页大图定位 | 坑 1、3、13~15、18、20、22 |
 | [`tools/mineru_cloud.py`](tools/mineru_cloud.py) | MinerU 云 API：白名单、强制 OCR、整本提交、结果质检 | 坑 12、16、17、23 |

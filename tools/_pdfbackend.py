@@ -60,6 +60,8 @@ class PdfDoc(Protocol):
     page_count: int
 
     def page(self, index: int) -> RawPage: ...
+    def text(self, index: int) -> str: ...
+    def render_png(self, index: int, zoom: float = 1.5) -> bytes: ...
     def close(self) -> None: ...
 
 
@@ -253,6 +255,33 @@ class _PdfiumDoc:
             content_bytes=0,  # pypdfium2 无直接读取内容流的 API；路径数已逐个统计，不影响判定
             image_boxes=boxes,
         )
+
+    def text(self, index: int) -> str:
+        page = self._doc[index]
+        try:
+            tp = page.get_textpage()
+            try:
+                return (tp.get_text_range() or "").replace("\r\n", "\n")
+            finally:
+                tp.close()
+        finally:
+            page.close()
+
+    def render_png(self, index: int, zoom: float = 1.5) -> bytes:
+        """需要 Pillow（pypdfium2 渲染结果转 PNG 用）；没有时抛 ImportError，调用方跳过配图。"""
+        import io
+
+        page = self._doc[index]
+        try:
+            bitmap = page.render(scale=zoom)
+            try:
+                buf = io.BytesIO()
+                bitmap.to_pil().save(buf, format="PNG")
+                return buf.getvalue()
+            finally:
+                bitmap.close()
+        finally:
+            page.close()
 
     def close(self) -> None:
         self._doc.close()

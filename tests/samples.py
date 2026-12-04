@@ -43,6 +43,22 @@ def _spec_page(c: canvas.Canvas, seed: int = 0) -> None:
         y -= 24
 
 
+_ITEMS = ["车站", "区间", "车辆基地", "主变电所", "控制中心", "停车场"]
+_VERBS = ["应设置", "宜采用", "不应小于", "应满足", "宜布置", "应符合"]
+
+
+def unique_clause(page: int, k: int) -> str:
+    """每页每条都不同的条文（内容台账测试用：重复句会掩盖丢页）。"""
+    return (f"{page}.1.{k} 第{page}页{_ITEMS[(page + k) % 6]}{_VERBS[(page * k) % 6]}"
+            f"第{k}条编号{page * 100 + k}的技术要求，间距{page}.{k}m。")
+
+
+def _unique_spec_page(c: canvas.Canvas, page: int) -> None:
+    c.setFont(FONT, 11)
+    for k in range(1, 16):
+        c.drawString(50, 800 - k * 40, unique_clause(page, k))
+
+
 def _scan_image(w: int, h: int, seed: int = 0) -> ImageReader:
     rnd = random.Random(seed)
     img = Image.new("L", (w, h), 245)
@@ -174,6 +190,7 @@ def build_all(out_dir: str) -> dict[str, str]:
         paths[name] = path
 
     make("spec", [lambda c, i=i: _spec_page(c, i) for i in range(6)])
+    make("spec_unique", [lambda c, i=i: _unique_spec_page(c, i) for i in range(1, 5)])
     make("drawing", [lambda c, i=i: _drawing_page(c, i) for i in range(3)])
     make("drawing_rotated", [lambda c, i=i: _rotated_drawing_page(c, i) for i in range(2)])
     make("scan", [lambda c, i=i: _scan_page(c, i) for i in range(4)])

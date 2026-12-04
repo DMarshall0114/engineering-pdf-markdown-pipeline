@@ -1,0 +1,102 @@
+import json
+from pathlib import Path
+
+import pipeline as pl
+import review_html
+from ledger import Haystack, chunks, mineru_blocks, normalize, page_coverage
+from samples import unique_clause
+
+
+# ------------------------------------------------------------ 匹配基础
+def test_normalize_ignores_markup_spacing_and_punctuation():
+    assert normalize("## **3.1.2** 车站 应设置，<td>间距 2m</td><!-- x -->") == "312车站应设置间距2m"
+
+
+def test_chunks_split_long_lines_and_skip_short():
+    out = chunks("短\n" + "一二三四五六七八九十" * 5)
+    assert [len(c) for c, _ in out] == [24, 24]  # 50 字切成 24+24，尾巴 2 字太短不计
+
+
+def test_page_coverage_counts_missing_and_excluded():
+    layer = "\n".join(unique_clause(1, k) for k in range(1, 11)) + "\n张工(012345)某公司 2026-10-25 10:35:18"
+    result = "\n".join(unique_clause(1, k) for k in range(1, 6))  # 后半页丢了，水印被清洗删了
+    cov = page_coverage(layer, Haystack(result), {normalize("张工(012345)某公司 2026-10-25 10:35:18")})
+    assert cov["excluded_chunks"] >= 1
+    assert 0.3 < cov["coverage"] < 0.7
+    assert cov["missing_samples"][0] == unique_clause(1, 6)
+    assert cov["result_lines"] == [1, 5]
+
+
+def test_lost_page_not_masked_by_same_text_far_away():
+    filler = "\n".join(unique_clause(9, k) for k in range(1, 16)) * 20
+    page = unique_clause(1, 1)
+    hay = Haystack(filler + "\n" + page)  # 同样的句子只在很远处出现
+    cov = page_coverage(page, hay, set())
+    assert cov["coverage"] == 0.0 and cov["found_elsewhere"] >= 1
+
+
+def test_mineru_blocks_checked_one_by_one():
+    hay = Haystack("车站应设置两条以上的疏散通道和出入口\n![](images/a1.jpg)\n")
+    blocks = mineru_blocks([
+        {"type": "text", "text": "车站应设置两条以上的疏散通道和出入口", "page_idx": 0, "bbox": [0, 0, 1, 1]},
+        {"type": "table", "table_body": "<table><tr><td>设备型号</td><td>额定功率千瓦</td></tr></table>",
+         "page_idx": 0},
+        {"type": "image", "img_path": "images/a1.jpg", "page_idx": 1},
+        {"type": "text", "text": "页", "page_idx": 1},
+    ], hay)
+    assert [b["status"] for b in blocks[1]] == ["output", "lost"]
+    assert blocks[2][0]["status"] == "output" and "图中文字未识别" in blocks[2][0]["note"]
+    assert blocks[2][1]["status"] == "excluded"
+
+
+# ------------------------------------------------------------ 接入流水线
+def _drop_second_half_of_page2(job, sid, seg):
+    parts = []
+    for p in range(seg["start"], seg["end"] + 1):
+        ks = range(1, 8) if p == 2 else range(1, 16)
+        parts.append(f"<!-- page {p} -->\n" + "\n".join(unique_clause(p, k) for k in ks))
+    return {"status": "done", "engine_used": "stub", "text": "\n\n".join(parts)}
+
+
+def test_pipeline_ledger_flags_lost_content_and_builds_review(samples, tmp_path, monkeypatch):
+    monkeypatch.setitem(pl.ENGINES, "fast", _drop_second_half_of_page2)
+    job = tmp_path / "j"
+    assert pl.main(["run", samples["spec_unique"], "-o", str(job), "--strict"]) == pl.EXIT_REVIEW
+    ledger = json.loads((job / "ledger.json").read_text(encoding="utf-8"))
+    status = {p["page"]: p["status"] for p in ledger["pages"]}
+    assert status == {1: "output", 2: "lost", 3: "output", 4: "output"}
+    p2 = ledger["pages"][1]
+    assert p2["missing_samples"][0] == unique_clause(2, 8)
+
+    rep = json.loads((job / "report.json").read_text(encoding="utf-8"))
+    cov = [i for i in rep["review_items"] if i["kind"] == "content_coverage"]
+    assert cov and cov[0]["pages"] == [2]
+    assert rep["ledger"]["by_status"] == {"output": 3, "lost": 1}
+
+    html = (job / "review.html").read_text(encoding="utf-8")
+    assert 'id="p2"' in html and unique_clause(2, 8) in html and 'id="p1"' not in html
+    assert (job / "assets" / "page-0002.png").exists()
+
+    # 单独重建复核页
+    assert review_html.main([str(job)]) == 0
+
+
+def test_pipeline_ledger_lists_unrecognized_figures(samples, tmp_path, monkeypatch):
+    monkeypatch.setattr(pl, "environment", lambda: {"opendataloader_pdf": None, "java_major": None})
+    job = tmp_path / "j"
+    pl.main(["run", samples["slides"], "-o", str(job)])
+    ledger = json.loads((job / "ledger.json").read_text(encoding="utf-8"))
+    assert ledger["summary"]["figures_not_recognized"] >= 4
+    assert all(f["status"] == "not_recognized" for p in ledger["pages"] for f in p.get("figures", []))
+    assert 'class="fig"' in (job / "review.html").read_text(encoding="utf-8")
+
+
+def test_unconverted_segment_shown_once(samples, tmp_path, monkeypatch):
+    monkeypatch.setattr(pl, "environment", lambda: {"opendataloader_pdf": None, "java_major": None})
+    job = tmp_path / "j"
+    assert pl.main(["run", samples["mixed"], "-o", str(job)]) == pl.EXIT_PARTIAL
+    ledger = json.loads((job / "ledger.json").read_text(encoding="utf-8"))
+    assert ledger["summary"]["not_converted_pages"] == [4, 5, 6]
+    picked = review_html.pick_pages(ledger)
+    assert [p["page"] for p in picked] == [4]  # 未转换段只放第一页
+    assert Path(job / "review.html").exists()
