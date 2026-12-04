@@ -173,3 +173,10 @@ def test_opendataloader_gets_split_segment(samples, tmp_path, monkeypatch):
     rep = report(job)
     assert rep["segments"][0]["engine_used"] == "opendataloader-fast"
     assert not any(i["kind"] == "engine_fallback" for i in rep["review_items"])
+
+
+def test_all_awaiting_says_not_started(samples, tmp_path, no_odl):
+    job = tmp_path / "j"
+    assert run("run", samples["scan"], "-o", job) == pl.EXIT_FAILED
+    reasons = report(job)["reasons"]
+    assert reasons[0].startswith("尚未开始转换") and "--ocr-engine cloud" in reasons[0]

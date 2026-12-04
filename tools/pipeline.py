@@ -449,7 +449,14 @@ class Job:
         write_text(self.dir / "result.raw.md", merged)
 
         if len(missing) == len(segs):
-            report["reasons"].append("没有任何页段转换成功")
+            waiting = [seg for seg in missing if states.get(seg["id"], {}).get("status") == AWAITING]
+            if len(waiting) == len(segs):
+                report["reasons"].append(
+                    "尚未开始转换：全部页段都需要 OCR/版面识别，默认（--ocr-engine manual）只等人工结果。可以："
+                    "① 原文件在云白名单内时 resume --ocr-engine cloud；"
+                    "② 用 MinerU 处理后把结果放进 inbox/<段ID>.md 再 resume")
+            else:
+                report["reasons"].append("没有任何页段转换成功")
         for seg in missing:
             st = states.get(seg["id"], {})
             report["reasons"].append(f"{seg['id']}（{pages_label(seg)}，{seg['engine']}）未完成："
