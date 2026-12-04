@@ -69,7 +69,17 @@ python tools/pipeline.py status jobs/规范     # 只看结论
 - **退出码**：0 complete；1 参数/任务目录错误；2 partial；3 failed；4 complete 但需复核（`--strict`）。
 - **扫描/图纸页段**默认 `--ocr-engine manual`：报告会写明把哪几页交给 MinerU 处理、结果存到 `inbox/<段ID>.md`，再 `resume`；
   `--ocr-engine cloud` 调用 `mineru_cloud.py`，白名单与强制 OCR 规则不变，被拒绝的段不会反复重试。
+- **文本页大图**（`--figures`）：默认 `crop` 按外接框裁出原图，插在 `result.md` 对应页的位置；`cloud` 再把裁图交 MinerU
+  识别图中文字（标注"区域识别，未经核对"），只处理图的区域，不重识别整页。原文件不在白名单时裁图同样不上传。
 - 原文件变了，`resume` 会拒绝续跑。下面的单个脚本仍可独立使用。
+
+### 用金标准验证效果
+```bash
+python tools/evaluate.py jobs/规范 --expected 金标准.md --strict           # 单个结果
+python tools/evaluate.py --suite 样本集/ --run --baseline results.json     # 样本集 + 与上次结果比较
+```
+按数字与单位、条文编号、标准号/图号/型号、强制性用词（应/不应/严禁……）、表格单元格、正文分项报告，
+改错一个尺寸或丢一个"不应"都计为关键错误。样本集怎么做见 [docs/evaluation.md](docs/evaluation.md)。
 
 ### 2. 先探测，再路由
 ```bash
@@ -168,6 +178,8 @@ python tools/add_frontmatter.py out/规范.md --source 规范.pdf --classify-jso
 | [`tools/pipeline.py`](tools/pipeline.py) | 统一入口：任务目录、按页段转换、断点续跑、complete/partial/failed 结论与复核项 | 坑 1、3、11、17 |
 | [`tools/ledger.py`](tools/ledger.py) | 内容台账：逐页/逐块核对原文内容是否进入结果，列出缺失句子 | 坑 17 |
 | [`tools/review_html.py`](tools/review_html.py) | 静态 HTML 复核页：原页与结果左右对照 | — |
+| [`tools/figures.py`](tools/figures.py) | 文本页大图区域级处理：裁图保留、云端区域识别、按页插回结果 | 坑 18 |
+| [`tools/evaluate.py`](tools/evaluate.py) | 端到端金标准评测：数字单位、条文、编号、强制性用词、表格；样本集与基线比较 | — |
 | [`tools/doctor.py`](tools/doctor.py) | 环境自检：后端、引擎、Java、CLI、token、白名单 | 坑 19 |
 | [`tools/classify.py`](tools/classify.py) | 逐页探测与引擎路由，混排文档输出页段，文本页大图定位 | 坑 1、3、13~15、18、20、22 |
 | [`tools/mineru_cloud.py`](tools/mineru_cloud.py) | MinerU 云 API：白名单、强制 OCR、整本提交、结果质检 | 坑 12、16、17、23 |
@@ -182,6 +194,7 @@ python tools/add_frontmatter.py out/规范.md --source 规范.pdf --classify-jso
 - 🛠️ **[工程排坑指南 (Pitfalls & Best Practices)](docs/pitfalls.md)**：形近字、矢量图纸、乱码文本层、扫描件 OCR 层、Windows 编码、云 API 边界等 23 条实战经验。
 - 💻 **[跨平台使用说明 (Cross-platform)](docs/cross-platform.md)**：配置文件位置、token 存放、编码、三平台差异。
 - 🤖 **[Agent Skill](skills/pdf-to-markdown/SKILL.md)**：给 Claude Code、自建 Agent 等使用的工作流说明，三平台通用。
+- 🎯 **[端到端评测 (Evaluation)](docs/evaluation.md)**：金标准样本集的做法、各项指标含义、离线回放与基线比较。
 - 📊 **[实测基准数据 (Benchmark)](docs/benchmark.md)**：OpenDataLoader fast 与 MinerU 的性能、资源与耗时对比。
 - 🧪 **[样例说明 (Examples)](examples/README.md)**：典型文档类型与合成测试样本。
 

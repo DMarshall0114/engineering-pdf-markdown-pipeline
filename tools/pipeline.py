@@ -15,6 +15,7 @@ pipeline.py - 统一入口：探测 → 分段转换 → 合并 → 后处理 �
     plan.json       classify 逐页探测结果（全量扫描）
     state.json      每个页段的状态：done / awaiting_input / blocked / failed
     segments/       每个页段的转换结果 <段ID>.md
+    assets/figures/ 文本页大图的裁图（--figures crop/cloud），result.md 中按页插入引用与区域识别文字
     inbox/          人工处理的页段结果放这里（<段ID>.md），resume 时自动收取
     raw/            引擎原始输出（拆分的页段 PDF、MinerU 解压结果等）
     result.raw.md   按页码合并、未经后处理的稿子（保留作对照）
@@ -353,6 +354,56 @@ class Job:
                    BLOCKED: f"被拒绝：{res.get('error')}", FAILED: f"失败：{res.get('error')}"}[res["status"]]
             log(f"  {sid} {seg['engine']}: {msg}")
 
+    def figures_of(self, seg: dict) -> list[dict]:
+        """该页段内所有大图（plan 中的外接框 + state 中的处理状态；没处理过的状态为空）。"""
+        fstate = self.state.get("figures", {})
+        out = []
+        for p in self.pages_in(seg):
+            for k, f in enumerate(p.get("figures") or [], 1):
+                fid = f"p{p['page']:04d}-f{k}"
+                out.append({"id": fid, "page": p["page"], "bbox": f[:4], **fstate.get(fid, {})})
+        return out
+
+    def stage_figures(self, log: Callable[[str], None]) -> None:
+        """文本页大图：裁图保留原图（crop），或再交云端做区域识别（cloud）。已处理的图不重做。"""
+        import figures
+
+        mode = self.manifest["options"].get("figures") or "crop"
+        if mode == "off":
+            return
+        done_fast = [s for s in self.plan.get("pipeline_segments", []) if s["engine"] == FAST
+                     and self.state["segments"].get(s["id"], {}).get("status") == DONE]
+        pages = [p for s in done_fast for p in self.pages_in(s) if p.get("figures")]
+        if not pages:
+            return
+        figs = self.state.setdefault("figures", {})
+
+        def cropped(p: dict) -> bool:
+            ids = [figures.fig_id(p["page"], k) for k in range(1, len(p["figures"]) + 1)]
+            return all(figs.get(i, {}).get("crop") and (self.dir / figs[i]["crop"]).exists() for i in ids)
+
+        todo = [p for p in pages if not cropped(p)]
+        if todo:
+            for f in figures.crop_figures(self.manifest["source"]["path"], todo, self.dir / "assets" / "figures",
+                                          self.manifest["options"].get("backend")):
+                figs[f["id"]] = {**figs.get(f["id"], {}), **f}
+            self.save_state()
+        if mode == "cloud":
+            pending = [f for f in figs.values() if f.get("crop") and f.get("status") not in ("recognized", "empty")]
+            if pending:
+                try:
+                    res = figures.RECOGNIZERS["cloud"](self.dir, pending, self.manifest["source"]["path"],
+                                                       self.manifest["options"].get("config"))
+                except Exception as e:  # noqa: BLE001
+                    res = {f["id"]: {"status": "failed", "error": f"{type(e).__name__}: {e}"} for f in pending}
+                for fid, r in res.items():
+                    figs[fid].update(r)
+                self.save_state()
+        counts: dict[str, int] = {}
+        for f in figs.values():
+            counts[f.get("status", "?")] = counts.get(f.get("status", "?"), 0) + 1
+        log(f"  大图 {len(figs)} 张：" + "，".join(f"{k} {v}" for k, v in sorted(counts.items())))
+
     def stage_finish(self, log: Callable[[str], None]) -> dict:
         """合并 → 后处理 → 修正 → 质检 → frontmatter → report。代价小，每次 run/resume 都重做。"""
         from add_frontmatter import build_frontmatter
@@ -382,8 +433,14 @@ class Job:
             if st["status"] == DONE and out.exists():
                 eng = st.get("engine_used") or seg["engine"]
                 engines_used.append(eng)
-                parts.append(f"<!-- {seg['id']} · {pages_label(seg)} · {eng} -->\n"
-                             + out.read_text(encoding="utf-8").strip() + "\n")
+                body = out.read_text(encoding="utf-8").strip() + "\n"
+                seg_figs = [f for f in self.state.get("figures", {}).values()
+                            if seg["start"] <= f["page"] <= seg["end"]]
+                if seg_figs:
+                    from figures import insert_figures
+
+                    body = insert_figures(body, sorted(seg_figs, key=lambda f: f["id"]))
+                parts.append(f"<!-- {seg['id']} · {pages_label(seg)} · {eng} -->\n" + body)
             else:
                 missing.append(seg)
                 parts.append(f"<!-- {seg['id']} · {pages_label(seg)} · 缺失 -->\n"
@@ -408,10 +465,13 @@ class Job:
                                                "detail": f"{st.get('fallback_reason')}，已用 PDF 文本层直抽；"
                                                          "阅读顺序、表格结构可能不准"})
             if seg["engine"] == FAST:
-                figs = [p["page"] for p in self.pages_in(seg) if p.get("figures")]
-                if figs:
+                unrec = [f for f in self.figures_of(seg) if f.get("status") != "recognized"]
+                if unrec:
+                    detail = "文本页含大图，图中文字未识别"
+                    if any(f.get("crop") for f in unrec):
+                        detail += "（原图已裁出插入结果，见 assets/figures/）"
                     report["review_items"].append({"kind": "figures_not_recognized", "segment": seg["id"],
-                                                   "pages": figs, "detail": "文本页含大图，图中文字未识别"})
+                                                   "pages": sorted({f["page"] for f in unrec}), "detail": detail})
             if st.get("engine_used") == "manual" and any(p["cls"] == "scan_ocr_layer" for p in self.pages_in(seg)):
                 report["review_items"].append({"kind": "confirm_forced_ocr", "segment": seg["id"],
                                                "detail": "人工处理的段含隐形 OCR 层扫描页，请确认是强制 OCR 的结果"})
@@ -509,7 +569,7 @@ class Job:
             ledger = build_ledger(plan=self.plan, segments=self.plan.get("pipeline_segments", []),
                                   states=self.state["segments"], result_text=result_text,
                                   page_text=lambda no: doc.text(no - 1), removed_lines=removed_lines,
-                                  job_dir=self.dir)
+                                  job_dir=self.dir, figures=self.state.get("figures", {}))
         finally:
             if doc is not None:
                 doc.close()
@@ -559,6 +619,7 @@ def execute(job: Job, log: Callable[[str], None], skip: frozenset[str] = frozens
         return EXIT_COMPLETE if job.state["stages"]["plan"]["status"] == DONE else EXIT_FAILED
     if job.state["stages"]["plan"]["status"] == DONE:
         job.stage_segments(log, skip)
+        job.stage_figures(log)
     return job.stage_finish(log)["exit_code"]
 
 
@@ -572,6 +633,8 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--plan-only", action="store_true", help="只探测并写 plan.json")
     run.add_argument("--ocr-engine", choices=["manual", "cloud"], default="manual",
                      help="扫描/图纸页段的处理方式（默认 manual：等人工结果放入 inbox/）")
+    run.add_argument("--figures", choices=["crop", "cloud", "off"], default="crop",
+                     help="文本页大图：crop 裁图保留（默认）；cloud 再交云端识别图中文字；off 不处理")
     run.add_argument("--config", help="mineru_cloud 的配置文件")
     run.add_argument("--backend", choices=["pymupdf", "pypdfium2"], help="强制 PDF 后端")
     run.add_argument("--no-fallback", action="store_true", help="OpenDataLoader 不可用时不退回文本层直抽")
@@ -587,6 +650,7 @@ def main(argv: list[str] | None = None) -> int:
     res = sub.add_parser("resume", help="继续未完成的任务（只处理未完成的页段，原文件变化时拒绝）")
     res.add_argument("job_dir")
     res.add_argument("--ocr-engine", choices=["manual", "cloud"], help="改用另一种方式处理剩余页段")
+    res.add_argument("--figures", choices=["crop", "cloud", "off"], help="改变大图处理方式")
     res.add_argument("--retry-blocked", action="store_true", help="重试被白名单拒绝的页段（配置改过之后）")
     res.add_argument("--strict", action="store_true", default=None)
 
@@ -602,7 +666,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "run":
             pdf = Path(args.pdf)
             job_dir = Path(args.job_dir) if args.job_dir else Path(f"{pdf.stem}.job")
-            options = {k: getattr(args, k) for k in ("plan_only", "ocr_engine", "config", "backend", "no_fallback",
+            options = {k: getattr(args, k) for k in ("plan_only", "ocr_engine", "figures", "config", "backend",
+                                                     "no_fallback",
                                                      "clean", "headings", "fix", "dict", "forbid", "clauses",
                                                      "no_frontmatter", "strict")}
             for d in args.dict:  # 词表先读一遍，格式错误在开工前暴露
@@ -630,6 +695,8 @@ def main(argv: list[str] | None = None) -> int:
         changed = False
         if args.ocr_engine and args.ocr_engine != opts.get("ocr_engine"):
             opts["ocr_engine"], changed = args.ocr_engine, True
+        if args.figures and args.figures != opts.get("figures"):
+            opts["figures"], changed = args.figures, True
         if args.strict is not None and args.strict != opts.get("strict"):
             opts["strict"], changed = args.strict, True
         if opts.get("plan_only"):

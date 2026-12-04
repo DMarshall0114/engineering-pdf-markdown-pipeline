@@ -61,7 +61,8 @@ class PdfDoc(Protocol):
 
     def page(self, index: int) -> RawPage: ...
     def text(self, index: int) -> str: ...
-    def render_png(self, index: int, zoom: float = 1.5) -> bytes: ...
+    def render_png(self, index: int, zoom: float = 1.5,
+                   clip: tuple[float, float, float, float] | None = None) -> bytes: ...
     def close(self) -> None: ...
 
 
@@ -160,8 +161,17 @@ class _MuPdfDoc:
         """只取文字层（不统计路径、图片），比 page() 轻得多。"""
         return self._doc[index].get_text("text") or ""
 
-    def render_png(self, index: int, zoom: float = 1.5) -> bytes:
-        pix = self._doc[index].get_pixmap(matrix=self._fitz.Matrix(zoom, zoom))
+    def render_png(self, index: int, zoom: float = 1.5, clip: tuple[float, float, float, float] | None = None) -> bytes:
+        """clip：可视页面坐标 (x0, y0, x1, y1)，左上原点，单位 pt（与 classify 的 figures 一致）。"""
+        fitz = self._fitz
+        page = self._doc[index]
+        rect = None
+        if clip:
+            r = page.rect
+            rect = fitz.Rect(r.x0 + clip[0], r.y0 + clip[1], r.x0 + clip[2], r.y0 + clip[3])
+            if page.rotation % 360:  # get_pixmap 的 clip 是未旋转页面坐标
+                rect = rect * page.derotation_matrix
+        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), clip=rect)
         return pix.tobytes("png")
 
     def close(self) -> None:
@@ -275,13 +285,17 @@ class _PdfiumDoc:
         finally:
             page.close()
 
-    def render_png(self, index: int, zoom: float = 1.5) -> bytes:
+    def render_png(self, index: int, zoom: float = 1.5, clip: tuple[float, float, float, float] | None = None) -> bytes:
         """需要 Pillow（pypdfium2 渲染结果转 PNG 用）；没有时抛 ImportError，调用方跳过配图。"""
         import io
 
         page = self._doc[index]
         try:
-            bitmap = page.render(scale=zoom)
+            crop = (0, 0, 0, 0)
+            if clip:  # pdfium 的 crop 是"从四边裁掉多少"，在旋转之后生效，正好对应可视页面
+                w, h = page.get_size()
+                crop = (max(0.0, clip[0]), max(0.0, h - clip[3]), max(0.0, w - clip[2]), max(0.0, clip[1]))
+            bitmap = page.render(scale=zoom, crop=crop)
             try:
                 buf = io.BytesIO()
                 bitmap.to_pil().save(buf, format="PNG")

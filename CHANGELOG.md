@@ -19,6 +19,15 @@
   `content_list.json` 逐块核对。缺失页进入 `review_items`（`content_coverage`）。只核对已发现的内容，局限写在台账里。
 - **静态复核页（review_html.py → `review.html`）**：只放需要人看的页，原页渲染图（未识别大图画框）与缺失句子、结果摘录左右对照，
   外加结论、复核项、质检问题表；深浅色自适应，窄屏单栏。`python tools/review_html.py 任务目录` 可单独重建。
+- **端到端评测（evaluate.py）**：结果 vs 金标准，分项报告数字与单位（缺失/多出/比较符变/单位变/数值变）、条文（漏条/乱序）、
+  标准号/图号/型号、强制性用词逐条比对、表格单元格与整行一致率、正文召回/精确率；任务目录另报耗时与复核量。
+  `--suite` 批量评测（`--run` 先转换；`inbox/` 冻结扫描段结果实现离线回放），`--baseline` 与上次结果比较，变差退出码 4。
+  说明见 `docs/evaluation.md`。
+- **区域级补识别（figures.py，`pipeline.py --figures crop|cloud|off`）**：文本页大图按外接框裁图保留并按页插回 `result.md`；
+  `cloud` 把裁图合成 PDF 交 MinerU 强制 OCR，文字以"区域识别，未经核对"引用块插在图下。原文件不过白名单/命中排除名单时裁图不上传。
+  已识别的图 `resume` 时不重复上传；台账与复核页显示每张图的状态。
+- **_pdfbackend**：`render_png()` 支持 `clip`（可视页面坐标，两个后端一致）。
+- 合成样本新增 `engineering`（数字单位、比较符、标准号、型号、强制性用词）。
 - **_pdfbackend**：新增轻量的 `text()`（只取文字层）与 `render_png()`（pypdfium2 后端需要 Pillow，没有时复核页不配图）。
 - **qa_check**：`--fix` 记录每一处替换（行号、原文、新值、规则、上下文）。有 `-o` 时自动写 `<输出>.fixes.json`，
   也可用 `--fix-log` 指定路径；终端/JSON 报告新增按错词合并的 `fix_groups`，`--full` 附逐处明细 `fix_changes`。

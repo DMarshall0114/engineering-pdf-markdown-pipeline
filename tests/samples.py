@@ -59,6 +59,25 @@ def _unique_spec_page(c: canvas.Canvas, page: int) -> None:
         c.drawString(50, 800 - k * 40, unique_clause(page, k))
 
 
+# 端到端评测样本：带数字单位、比较符、标准号、型号、强制性用词的条文（每行一条，便于写金标准）
+ENGINEERING_LINES = [
+    "3.2.1 站台宽度不应小于2.5m，站台长度宜为120m。",
+    "3.2.2 车站设计应执行GB 50157-2013的规定。",
+    "3.2.3 主变电所进线电缆采用YJV-0.6-1kV型。",
+    "3.2.4 区间纵坡不宜大于30‰，困难地段不得大于35‰。",
+    "3.2.5 出入口数量不应少于2个，疏散距离≤50m。",
+    "3.2.6 严禁在疏散通道内设置商业设施。",
+    "3.3.1 车辆基地用地面积约为28.6公顷，投资12.5亿元。",
+    "3.3.2 检修库屋面荷载取0.5kN/m2，图号S-01-003。",
+]
+
+
+def _engineering_page(c: canvas.Canvas) -> None:
+    c.setFont(FONT, 11)
+    for k, line in enumerate(ENGINEERING_LINES, 1):
+        c.drawString(50, 800 - k * 40, line)
+
+
 def _scan_image(w: int, h: int, seed: int = 0) -> ImageReader:
     rnd = random.Random(seed)
     img = Image.new("L", (w, h), 245)
@@ -190,6 +209,7 @@ def build_all(out_dir: str) -> dict[str, str]:
         paths[name] = path
 
     make("spec", [lambda c, i=i: _spec_page(c, i) for i in range(6)])
+    make("engineering", [_engineering_page])
     make("spec_unique", [lambda c, i=i: _unique_spec_page(c, i) for i in range(1, 5)])
     make("drawing", [lambda c, i=i: _drawing_page(c, i) for i in range(3)])
     make("drawing_rotated", [lambda c, i=i: _rotated_drawing_page(c, i) for i in range(2)])

@@ -1,0 +1,119 @@
+import json
+import shutil
+from pathlib import Path
+
+import evaluate as ev
+import pipeline as pl
+from samples import ENGINEERING_LINES
+
+GOLD = "\n".join(ENGINEERING_LINES) + "\n"
+
+
+# ------------------------------------------------------------ 分项指标
+def test_identical_has_no_critical_errors():
+    r = ev.evaluate(GOLD, GOLD)
+    assert r["critical_count"] == 0
+    assert r["numbers"]["recall"] == 1.0 and r["clauses"]["recall"] == 1.0 and r["text"]["recall"] == 1.0
+    assert r["identifiers"]["reference"] == 3  # GB 50157-2013、YJV-0.6-1kV、S-01-003
+
+
+def test_engineering_errors_are_named_specifically():
+    bad = (GOLD.replace("不应小于2.5m", "小于2.5m")        # 否定丢失 → 比较符变 + 用词变
+           .replace("30‰", "30%")                         # 单位变
+           .replace("12.5亿元", "1.25亿元")                # 数值变
+           .replace("GB 50157-2013", "GB 5O157-2013")     # 标准号误识
+           .replace("3.2.6 严禁在疏散通道内设置商业设施。\n", ""))  # 漏条
+    r = ev.evaluate(bad, GOLD)
+    crit = "\n".join(r["critical"])
+    assert "比较符变了：不应小于2.5m → 小于2.5m" in crit
+    assert "单位变了：不宜大于30‰ → 不宜大于30%" in crit
+    assert "数值变了：12.5亿元 → 1.25亿元" in crit
+    assert "编号缺失：GB50157-2013" in crit
+    assert "漏条：3.2.6" in crit
+    assert "用词变化：3.2.1: 不应宜 → 宜" in crit
+
+
+def test_clause_numbers_not_counted_as_quantities_and_order_checked():
+    q = ev.quantities("3.2.1 宽度2.5m\n3.2.10 共3座")
+    assert q == {("", "2.5", "m"): 1, ("", "3", "座"): 1}
+    swapped = "3.2.2 乙\n3.2.1 甲\n3.2.3 丙"
+    r = ev.compare_clauses(ev.clauses("3.2.1 甲\n3.2.2 乙\n3.2.3 丙"), ev.clauses(swapped))
+    assert r["out_of_order"] == 1 and not r["missing"]
+
+
+def test_prepare_drops_frontmatter_and_pipeline_markers():
+    md = ("---\nsource_pages: 186\n---\n\n<!-- s01 · 第 1-3 页 -->\n3.2.1 宽度2.5m\n"
+          "> ⚠ 第 4-7 页尚未转换（mineru-ocr）。\n")
+    assert ev.quantities(ev.prepare(md)) == {("", "2.5", "m"): 1}
+
+
+def test_tables_markdown_and_html_cells():
+    ref = "| 设备 | 功率 |\n|---|---|\n| 风机 | 15kW |\n| 水泵 | 7.5kW |\n"
+    got = "<table><tr><td>设备</td><td>功率</td></tr><tr><td>风机</td><td>7.5kW</td></tr>" \
+          "<tr><td>水泵</td><td>15kW</td></tr></table>"
+    r = ev.compare_tables(ev.table_rows(ref), ev.table_rows(got))
+    assert r["cell_recall"] == 1.0  # 单元格都在
+    assert r["row_exact"] == 0.3333  # 但参数落错了行
+    assert "风机 | 15kW" in r["rows_not_matched"]
+
+
+def test_cli_strict_and_job_cost(samples, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(pl, "environment", lambda: {"opendataloader_pdf": None, "java_major": None})
+    job = tmp_path / "job"
+    pl.main(["run", samples["engineering"], "-o", str(job)])
+    gold = tmp_path / "expected.md"
+    gold.write_text(GOLD, encoding="utf-8")
+    capsys.readouterr()
+    assert ev.main([str(job), "--expected", str(gold), "--strict", "--json"]) == 0  # 文本层直抽：零关键错误
+    res = json.loads(capsys.readouterr().out)
+    assert res["critical_count"] == 0 and res["cost"]["status"] == "complete"
+    assert res["cost"]["engines"] == ["pdf-text"]
+
+    bad = tmp_path / "bad.md"
+    bad.write_text(GOLD.replace("≤50m", "≤5Om"), encoding="utf-8")
+    assert ev.main([str(bad), "--expected", str(gold), "--strict"]) == 4
+    assert "数字缺失：≤50m" in capsys.readouterr().out
+
+
+# ------------------------------------------------------------ 样本集：--run、inbox 离线回放、基线比较
+def _make_suite(samples, root: Path) -> Path:
+    eng = root / "suite" / "engineering"
+    eng.mkdir(parents=True)
+    shutil.copy(samples["engineering"], eng / "source.pdf")
+    (eng / "expected.md").write_text(GOLD, encoding="utf-8")
+    (eng / "case.json").write_text(json.dumps({"headings": True, "figures": "off"}), encoding="utf-8")
+
+    mixed = root / "suite" / "mixed_replay"  # 扫描段用冻结的结果回放，不联网
+    (mixed / "inbox").mkdir(parents=True)
+    shutil.copy(samples["mixed"], mixed / "source.pdf")
+    (mixed / "inbox" / "s02_p4-7.md").write_text("4.1.1 扫描页条文，净距不应小于0.6m。\n", encoding="utf-8")
+    (mixed / "expected.md").write_text("4.1.1 扫描页条文，净距不应小于0.6m。\n", encoding="utf-8")
+
+    only = root / "suite" / "precomputed"
+    only.mkdir()
+    (only / "expected.md").write_text("3.1.1 宽度2.5m\n", encoding="utf-8")
+    (only / "result.md").write_text("3.1.1 宽度25m\n", encoding="utf-8")
+    return root / "suite"
+
+
+def test_suite_run_replay_and_baseline(samples, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(pl, "environment", lambda: {"opendataloader_pdf": None, "java_major": None})
+    suite = _make_suite(samples, tmp_path)
+    base = tmp_path / "base.json"
+    assert ev.main(["--suite", str(suite), "--run", "-o", str(base)]) == 0
+    res = json.loads(base.read_text(encoding="utf-8"))
+    s = res["summary"]
+    assert s["engineering"]["critical"] == 0
+    assert res["cases"]["mixed_replay"]["cost"]["status"] == "complete"  # inbox 回放后完整
+    assert s["mixed_replay"]["numbers_recall"] == 1.0
+    assert s["precomputed"]["critical"] == 1
+
+    # 引擎"退步"：同样的样本集，结果改坏一处 → 与基线比较失败
+    def worse_engine(job, sid, seg):
+        return {"status": "done", "engine_used": "stub", "text": GOLD.replace("120m", "12m")}
+
+    monkeypatch.setitem(pl.ENGINES, "fast", worse_engine)
+    capsys.readouterr()
+    assert ev.main(["--suite", str(suite), "--run", "--baseline", str(base)]) == 4
+    out = capsys.readouterr().out
+    assert "变差：engineering: critical 0 → 1" in out

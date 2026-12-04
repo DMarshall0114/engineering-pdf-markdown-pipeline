@@ -102,7 +102,9 @@ def pick_pages(ledger: dict, limit: int = MAX_PAGES) -> list[dict]:
             if e.get("segment") in seen_segs:
                 continue
             seen_segs.add(e.get("segment"))
-        if e["status"] in order or e.get("figures") or any(b["status"] == "lost" for b in e.get("blocks", [])):
+        unrec_fig = any(f["status"] != "recognized" for f in e.get("figures", []))
+        lost_block = any(b["status"] == "lost" for b in e.get("blocks", []))
+        if e["status"] in order or unrec_fig or lost_block:
             picked.append(e)
     picked.sort(key=lambda e: (order.get(e["status"], 3), e["page"]))
     return sorted(picked[:limit], key=lambda e: e["page"])
@@ -142,8 +144,13 @@ def page_card(e: dict, img: dict | None, result_lines: list[str]) -> str:
     right = []
     if e.get("reason"):
         right.append(f"<p>{_e(e['reason'])}</p>")
-    if e.get("figures"):
-        right.append(f'<p class="bad">{len(e["figures"])} 张大图的文字未识别（左图红框），需另行识别或人工补录。</p>')
+    unrec = [f for f in e.get("figures", []) if f["status"] != "recognized"]
+    if unrec:
+        right.append(f'<p class="bad">{len(unrec)} 张大图的文字未识别（左图红框）：'
+                     f'{_e("；".join(dict.fromkeys(f["reason"] for f in unrec)))}</p>')
+    rec = [f for f in e.get("figures", []) if f["status"] == "recognized"]
+    if rec:
+        right.append(f'<p class="warn">{len(rec)} 张大图已区域识别（未经核对，结果中以引用块标出）。</p>')
     if e.get("missing_samples"):
         items = "".join(f"<li>{_e(x)}</li>" for x in e["missing_samples"])
         right.append(f'<p><b>原文字层有、结果中找不到：</b></p><ul class="miss">{items}</ul>')

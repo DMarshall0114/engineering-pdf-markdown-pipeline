@@ -160,7 +160,8 @@ def mineru_blocks(content_list: list[dict], hay: Haystack) -> dict[int, list[dic
 
 
 def build_ledger(*, plan: dict, segments: list[dict], states: dict[str, dict], result_text: str,
-                 page_text: Callable[[int], str], removed_lines: list[str], job_dir: Path) -> dict[str, Any]:
+                 page_text: Callable[[int], str], removed_lines: list[str], job_dir: Path,
+                 figures: dict[str, dict] | None = None) -> dict[str, Any]:
     """page_text(page_no) -> 该页文字层；segments 为 pipeline_segments；states 为 state.json 的 segments。"""
     hay = Haystack(result_text)
     excluded = {normalize(x) for x in removed_lines if len(normalize(x)) >= CHUNK_MIN}
@@ -208,9 +209,23 @@ def build_ledger(*, plan: dict, segments: list[dict], states: dict[str, dict], r
                 entry["reason"] = (f"按引擎块核对：{len(states_) - lost}/{len(states_)} 块已进入结果；"
                                    "版面漏检的内容发现不了")
         if p.get("figures") and seg and seg["engine"] == "opendataloader-fast" and st.get("status") == "done":
-            entry["figures"] = [{"bbox": list(f[:4]), "area": f[4] if len(f) > 4 else None,
-                                 "status": "not_recognized", "reason": "文本页大图，图中文字 fast 模式抽不到"}
-                                for f in p["figures"]]
+            entry["figures"] = []
+            for k, f in enumerate(p["figures"], 1):
+                fs = (figures or {}).get(f"p{no:04d}-f{k}", {})
+                fig = {"id": f"p{no:04d}-f{k}", "bbox": list(f[:4]), "area": f[4] if len(f) > 4 else None}
+                if fs.get("status") == "recognized":
+                    fig.update(status="recognized", chars=len(normalize(fs.get("text", ""))),
+                               reason="区域识别（未经核对）")
+                else:
+                    fig.update(status="not_recognized",
+                               reason={"blocked": f"区域识别被拒绝：{fs.get('error')}",
+                                       "failed": f"区域识别失败：{fs.get('error')}",
+                                       "empty": "区域识别未得到文字",
+                                       "cropped": "原图已裁出保留，图中文字未识别"}.get(
+                                           fs.get("status"), "文本页大图，图中文字 fast 模式抽不到"))
+                if fs.get("crop"):
+                    fig["crop"] = fs["crop"]
+                entry["figures"].append(fig)
         pages_out.append(entry)
 
     counts: dict[str, int] = {}
@@ -222,7 +237,10 @@ def build_ledger(*, plan: dict, segments: list[dict], states: dict[str, dict], r
             "pages": len(pages_out), "by_status": counts,
             "lost_pages": pick("lost"), "incomplete_pages": pick("incomplete"),
             "unverified_pages": pick("unverified"), "not_converted_pages": pick("not_converted"),
-            "figures_not_recognized": sum(len(e.get("figures", [])) for e in pages_out),
+            "figures_not_recognized": sum(1 for e in pages_out for f in e.get("figures", [])
+                                          if f["status"] != "recognized"),
+            "figures_recognized": sum(1 for e in pages_out for f in e.get("figures", [])
+                                      if f["status"] == "recognized"),
             "blocks_lost": sum(1 for e in pages_out for b in e.get("blocks", []) if b["status"] in ("lost",)),
             "excluded_lines": len(removed_lines),
         },
