@@ -6,6 +6,9 @@
   现在遇到这种情况每 15 秒重试、最多等 5 分钟，不再直接判失败；仍未就绪时提示"服务仍在启动，确认就绪后 resume"，
   只有真正未运行时才提示 `mineru server start`。来自 Mac 实测：重启服务后立即解析失败。
 
+- **pipeline**：OpenDataLoader 退回文本层时，原因里写明当前 Python 路径或 JAVA_HOME；manifest 记录 `python_executable`、`java_home`。
+  来自 Mac 实测：doctor 与流水线用了不同的 Python，doctor 显示已安装、流水线却报未安装。
+
 ## v0.5.0（PR #4）
 
 主题：一条命令跑完、可续跑、结论明确；自动修正必须留下证据，且不得改动关键数据。

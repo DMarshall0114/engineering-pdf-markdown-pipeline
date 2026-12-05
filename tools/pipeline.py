@@ -108,7 +108,8 @@ def environment() -> dict:
     from doctor import _module_version, find_java
 
     return {"pdf_backends": available_backends(), "opendataloader_pdf": _module_version("opendataloader_pdf"),
-            "java_major": find_java()["major"], "python": sys.version.split()[0], "pipeline": __version__}
+            "java_major": find_java()["major"], "python": sys.version.split()[0],
+            "python_executable": sys.executable, "java_home": os.environ.get("JAVA_HOME"), "pipeline": __version__}
 
 
 # ------------------------------------------------------------------ 页段引擎
@@ -175,9 +176,9 @@ def extract_fast(job: Job, sid: str, seg: dict) -> dict:
     work.mkdir(parents=True, exist_ok=True)
     why = None
     if not env.get("opendataloader_pdf"):
-        why = "未安装 opendataloader-pdf"
+        why = f"未安装 opendataloader-pdf（当前 Python：{env.get('python_executable') or '?'}）"
     elif (env.get("java_major") or 0) < 11:
-        why = "Java 11+ 不可用"
+        why = f"Java 11+ 不可用（JAVA_HOME={env.get('java_home') or '未设置'}）"
     else:
         try:
             whole = seg["start"] == 1 and seg["end"] == job.plan["total_pages"]
