@@ -8,7 +8,8 @@ evaluate.py - 端到端金标准评测：转换结果 vs 人工核对过的参�
     clauses      条文编号：漏条、多条、乱序（跨页串读、吞段）
     identifiers  标准号、图号、设备型号：缺失、多出（编号被拆开或误改）
     modal        强制性用词（严禁/不得/不应/应/宜/可……）逐条比对：同一条文里用词变了
-    tables       表格单元格：单元格召回/精确率、整行一致率（参数落错列、单位错配）
+    tables       表格单元格：单元格召回/精确率、整行一致率；按行标题对齐逐格比较（参数落错列、
+                 一格里上下两个值被拼在一起），不一致的单元格与缺失的行计入 critical
     text         正文句段召回/精确率（去掉空白、标点、Markdown 标记后比）
 
 critical 列出"会改变工程含义"的错误：数字缺失/多出/比较符/单位、漏条、编号缺失、用词变化。
@@ -22,7 +23,8 @@ critical 列出"会改变工程含义"的错误：数字缺失/多出/比较符/
     python tools/evaluate.py --suite 样本集/ --run -o results.json      # 先用 pipeline 转换再评测
     python tools/evaluate.py --suite 样本集/ --baseline results.json    # 与上次结果比较，关键指标变差即失败
 
-样本目录：expected.md（必需）；source.pdf + case.json（pipeline 选项，可选）用于 --run；
+样本目录：expected.md 与 STATUS（必需，第一行以"已核对"开头才评测，其余跳过并列出）；
+source.pdf + case.json（pipeline 选项，可选）用于 --run；
 inbox/（可选）预先放好的扫描段结果，等于"冻结的引擎响应"，评测可离线复现；
 或直接放 result.md（不跑 pipeline，只评测）。原文件涉密或有版权时不要提交到公开仓库。
 
@@ -196,8 +198,13 @@ _TD_RE = re.compile(r"<t[dh][^>]*>(.*?)</t[dh]>", re.DOTALL | re.IGNORECASE)
 _SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
 
 
+_BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+
+
 def _cell(s: str) -> str:
-    return re.sub(r"\s+|\*\*|<[^>]+>", "", s)
+    """规范化单元格：单元格内换行 <br> 当作分隔符"/"（一格上下两个值），其余标记与空白去掉。"""
+    s = re.sub(r"\s+|\*\*|<[^>]+>", "", _BR_RE.sub("/", s))
+    return re.sub(r"/{2,}", "/", s).strip("/")  # 格末多余的 <br>、连续换行不算差异
 
 
 def table_rows(text: str) -> list[tuple[str, ...]]:
@@ -218,11 +225,29 @@ def compare_tables(ref: list[tuple[str, ...]], got: list[tuple[str, ...]]) -> di
     hit = sum((rc & gc).values())
     rows_hit = sum((Counter(ref) & Counter(got)).values())
     bad_rows = [" | ".join(r) for r in (Counter(ref) - Counter(got)).elements()]
+    # 按行标题（第一列）对齐，逐格比较：参数落错列、一格里上下两个值被拼在一起等，数字都在也会报出
+    cell_diffs, rows_missing = [], []
+    pool: dict[str, list[tuple[str, ...]]] = {}
+    for r in got:
+        if r and r[0]:
+            pool.setdefault(r[0], []).append(r)
+    for r in ref:
+        if not r or not r[0]:
+            continue
+        cands = pool.get(r[0])
+        if not cands:
+            rows_missing.append(r[0])
+            continue
+        g = cands.pop(0)
+        for k, cell in enumerate(r[1:], 2):
+            other = g[k - 1] if k - 1 < len(g) else ""
+            if cell != other:
+                cell_diffs.append(f"{r[0]}[第{k}列]：{cell or '（空）'} → {other or '（空）'}")
     return {"rows": len(ref), "cells": sum(rc.values()),
             "cell_recall": round(hit / sum(rc.values()), 4) if rc else None,
             "cell_precision": round(hit / sum(gc.values()), 4) if gc else None,
             "row_exact": round(rows_hit / len(ref), 4) if ref else None,
-            "rows_not_matched": bad_rows[:20]}
+            "rows_not_matched": bad_rows[:20], "cell_diffs": cell_diffs[:50], "rows_missing": rows_missing[:20]}
 
 
 # ------------------------------------------------------------------ 正文
@@ -268,6 +293,8 @@ def evaluate(result_text: str, expected_text: str) -> dict[str, Any]:
         crit.append(f"条文乱序：{r['clauses']['out_of_order']} 处")
     crit += [f"编号缺失：{x}" for x in r["identifiers"]["missing"]]
     crit += [f"用词变化：{x}" for x in r["modal"]["changes"]]
+    crit += [f"表格单元格不一致：{x}" for x in r["tables"]["cell_diffs"]]
+    crit += [f"表格行缺失：{x}" for x in r["tables"]["rows_missing"]]
     r["critical_count"] = len(crit)
     r["critical"] = crit[:100]
     return r
@@ -326,9 +353,32 @@ def run_case(case: Path, log) -> Path:
     return job
 
 
-def evaluate_suite(suite: Path, run: bool, log) -> dict[str, Any]:
-    cases = {}
-    for case in sorted(p for p in suite.iterdir() if p.is_dir() and (p / "expected.md").exists()):
+# 认可的写法：已核对、已人工核对、人工已核对、核对完成、已校核、verified；"待（人工）核对"等不算
+VERIFIED_RE = re.compile(r"^\s*(?:已(?:人工)?(?:核对|校核)|人工已核对|核对完成|verified(?![a-z]))", re.IGNORECASE)
+
+
+def case_verified(case: Path) -> tuple[bool, str]:
+    """样本目录的 STATUS 文件第一行以"已核对""已人工核对"等（或 verified）开头才算金标准。"""
+    status = case / "STATUS"
+    if not status.exists():
+        return False, "缺 STATUS 文件"
+    first = (status.read_text(encoding="utf-8-sig").strip().splitlines() or [""])[0]
+    return (True, first) if VERIFIED_RE.match(first) else (False, f"STATUS 为「{first or '空'}」")
+
+
+def evaluate_suite(suite: Path, run: bool, log, include_unverified: bool = False) -> dict[str, Any]:
+    cases: dict[str, Any] = {}
+    skipped: dict[str, str] = {}
+    for case in sorted(p for p in suite.iterdir() if p.is_dir()):
+        if not (case / "expected.md").exists():
+            if (case / "expected.draft.md").exists():
+                skipped[case.name] = "只有 expected.draft.md，尚未定稿"
+            continue
+        ok, why = case_verified(case)
+        if not ok and not include_unverified:
+            skipped[case.name] = f"未核对（{why}）"
+            log(f"  {case.name}: 跳过，未核对（{why}）")
+            continue
         expected = (case / "expected.md").read_text(encoding="utf-8")
         if run and (case / "source.pdf").exists():
             target = run_case(case, log)
@@ -348,7 +398,12 @@ def evaluate_suite(suite: Path, run: bool, log) -> dict[str, Any]:
         if job is not None:
             r["cost"] = job_cost(job)
         cases[case.name] = r
-    return {"cases": cases, "summary": {k: headline(v) for k, v in cases.items() if "error" not in v}}
+    out = {"cases": cases, "summary": {k: headline(v) for k, v in cases.items() if "error" not in v}}
+    if skipped:
+        out["skipped"] = skipped
+    if include_unverified:
+        out["include_unverified"] = True  # 含未核对样本：结果不能当基线
+    return out
 
 
 def compare_baseline(current: dict, baseline: dict) -> list[str]:
@@ -396,6 +451,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--expected", help="金标准 Markdown")
     ap.add_argument("--suite", help="样本集目录（每个子目录一个样本）")
     ap.add_argument("--run", action="store_true", help="--suite 时先用 pipeline 转换 source.pdf")
+    ap.add_argument("--include-unverified", action="store_true",
+                    help="--suite 时也评测 STATUS 不是「已核对」的样本（仅用于调试，结果不能当基线）")
     ap.add_argument("--baseline", help="上次的样本集结果 JSON，关键指标变差时退出码 4")
     ap.add_argument("-o", "--output", help="把完整结果写入 JSON 文件")
     ap.add_argument("--json", action="store_true", help="以 JSON 输出到标准输出")
@@ -406,8 +463,15 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.suite:
-            res = evaluate_suite(Path(args.suite), args.run, log)
+            res = evaluate_suite(Path(args.suite), args.run, log, args.include_unverified)
             crit = sum(s["critical"] for s in res["summary"].values())
+            if not res["cases"]:
+                log("错误: 没有任何样本被评测（见上方跳过原因）。STATUS 第一行需以「已核对」「已人工核对」等开头，"
+                    "且样本目录有 expected.md")
+                if args.output:
+                    Path(args.output).write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n",
+                                                 encoding="utf-8")
+                return 1
         else:
             if not args.result or not args.expected:
                 ap.error("需要 result 与 --expected，或者 --suite")
@@ -421,6 +485,9 @@ def main(argv: list[str] | None = None) -> int:
         log(f"错误: {e}")
         return 1
 
+    if baseline and baseline.get("include_unverified"):
+        log("错误: 基线结果含未核对样本（--include-unverified），不能用来比较")
+        return 1
     worse = compare_baseline(res, baseline) if baseline else []
     if baseline:
         res["baseline_regressions"] = worse
@@ -435,6 +502,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{name:<24}{h['critical']:>8}{f(h['numbers_recall']):>10}{f(h['clauses_recall']):>10}"
                   f"{h['identifiers_missing']:>8}{h['modal_changes']:>8}{f(h['table_cell_recall']):>10}"
                   f"{f(h['text_recall']):>10}")
+        for name, why in res.get("skipped", {}).items():
+            print(f"  跳过 {name}：{why}")
         for w in worse:
             print(f"  变差：{w}")
     else:

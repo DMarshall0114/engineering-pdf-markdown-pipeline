@@ -14,7 +14,8 @@ qa_check.py - 转换结果质量抽检：字数统计、OCR 形近字扫描、�
 4. 禁用串（--forbid）：已知的错误写法不得出现。典型用法是把扫描件旧 OCR 层里
    核实过的错字（如 "3.2.n"、"Zm内"）列进来，验证重新识别没有沿用旧层（坑 17）；
 5. 条文编号连续性（--clauses）：x.y.z 条文在每节内应从 1 起逐个递增，
-   跳号、重号、乱序往往意味着 OCR 吞段或跨页串读（坑 2、坑 17）。
+   跳号、重号、乱序往往意味着 OCR 吞段或跨页串读（坑 2、坑 17）；
+6. 表格单元格（--tables）：一格里上下两个值被首尾相连（如"不燃0.75不燃0.50"），数字都在、对应关系却丢了。
 
 用法：
     python tools/qa_check.py out.md
@@ -312,6 +313,70 @@ def check_clauses(text: str) -> dict:
             "restarts_detected": restarts, "gaps_in_explanation": explained_gaps}
 
 
+# ------------------------------------------------------------------ 表格单元格
+_TABLE_ROW_RE = re.compile(r"<tr[^>]*>(.*?)</tr>", re.DOTALL | re.IGNORECASE)
+_TABLE_CELL_RE = re.compile(r"<t[dh][^>]*>(.*?)</t[dh]>", re.DOTALL | re.IGNORECASE)
+_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
+_LABEL_NUM_RE = re.compile(r"[\u4e00-\u9fff]{1,6}[≥≤<>]?\d+(?:\.\d+)?(?:[A-Za-z%‰℃°]{1,4})?")
+
+
+def _clean_cell(c: str) -> str:
+    """单元格内换行 <br> 视为分隔符"/"，其余 HTML 标记去掉；首尾的分隔符不算（引擎常在格末多加 <br>），
+    连续分隔符合并。"""
+    c = re.sub(r"<[^>]+>", "", re.sub(r"<br\s*/?>", "/", c, flags=re.IGNORECASE))
+    return re.sub(r"\s*/[\s/]*", "/", c).strip().strip("/").strip()
+
+
+def table_cells(text: str) -> list[tuple[int, str]]:
+    """(行号, 单元格文本) —— Markdown 管道表与 HTML 表格（HTML 表格可跨多行）。"""
+    out = []
+    for ln, line in enumerate(text.split("\n"), 1):
+        s = line.strip()
+        if s.startswith("|") and not _TABLE_SEP_RE.match(s):
+            out += [(ln, _clean_cell(c)) for c in s.strip("|").split("|")]
+    for tr in _TABLE_ROW_RE.finditer(text):
+        ln = text.count("\n", 0, tr.start()) + 1
+        out += [(ln, _clean_cell(c)) for c in _TABLE_CELL_RE.findall(tr.group(1))]
+    return sorted(out, key=lambda x: x[0])
+
+
+def _split_values(cell: str, vocab: set[str]) -> list[str] | None:
+    """把单元格拆成 ≥2 个紧挨着的"值"（"文字+数字"或表中单独出现过的值）；拆不开返回 None。"""
+    n = len(cell)
+    best: list[list[str] | None] = [None] * (n + 1)
+    best[0] = []
+    for i in range(n):
+        if best[i] is None:
+            continue
+        for j in range(i + 1, min(n, i + 16) + 1):
+            part = cell[i:j]
+            is_value = part in vocab or _LABEL_NUM_RE.fullmatch(part)
+            if is_value and (best[j] is None or len(best[j]) > len(best[i]) + 1):
+                best[j] = best[i] + [part]
+    return best[n] if best[n] and len(best[n]) >= 2 else None
+
+
+def check_table_cells(text: str) -> list[dict]:
+    """找出疑似"一格里上下两个值被拼在一起"的单元格，如"不燃0.75不燃0.50""难燃0.50可燃"。
+
+    原表一格内上下各一个值、分别适用于不同对象时，转换常把两值首尾相连，数字都在，对应关系却丢了。
+    只是线索，需对照原表确认各值的适用对象。
+    """
+    cells = table_cells(text)
+    vocab = {re.sub(r"\s+|\*\*", "", c) for _, c in cells}
+    vocab = {v for v in vocab if 1 < len(v) <= 12 and not re.search(r"\d", v)}
+    hits = []
+    for ln, c in cells:
+        cell = re.sub(r"\s+|\*\*", "", c)
+        # 两值之间已有明确分隔符（/、；）的不算；只隔空格的照样检查——上下两行被压成一行
+        if not (4 <= len(cell) <= 40) or not re.search(r"\d", cell) or re.search(r"[/／、；;]", cell):
+            continue
+        parts = _split_values(cell, vocab)
+        if parts:
+            hits.append({"line": ln, "cell": cell, "parts": parts})
+    return hits
+
+
 def compare_numbers(text: str, reference: str) -> dict:
     a, b = Counter(NUMBER_RE.findall(text)), Counter(NUMBER_RE.findall(reference))
     return {
@@ -348,6 +413,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--forbid", action="append", default=[], metavar="TEXT",
                     help="不得出现的已知错误写法（字面匹配，可重复）")
     ap.add_argument("--clauses", action="store_true", help="检查 x.y.z 条文编号是否连续")
+    ap.add_argument("--tables", action="store_true", help="检查表格中疑似把上下两个值拼在一格的单元格")
     ap.add_argument("--json", action="store_true", help="以 JSON 输出报告（问题按错词合并，见 issue_groups）")
     ap.add_argument("--full", action="store_true", help="JSON 中附带逐条问题明细 issues（默认省略，体积大）")
     ap.add_argument("--max-lines", type=int, default=10, metavar="N", help="每类问题最多列出的行号数（默认 10）")
@@ -381,6 +447,8 @@ def main(argv: list[str] | None = None) -> int:
         report["issues"] = issues
     if args.clauses:
         report["clauses"] = check_clauses(text)
+    if args.tables:
+        report["table_cells"] = check_table_cells(text)
     if ref is not None:
         report["numbers"] = compare_numbers(text, ref)
 
@@ -436,6 +504,11 @@ def main(argv: list[str] | None = None) -> int:
                 if cl[key]:
                     more = f" …另 {len(cl[key]) - 30} 处" if len(cl[key]) > 30 else ""
                     print(f"  {label} {len(cl[key])} 处：{', '.join(cl[key][:30])}{more}", file=out)
+        if report.get("table_cells"):
+            tc = report["table_cells"]
+            print(f"表格：{len(tc)} 个单元格疑似把上下两个值拼在一起（需对照原表确认各值适用对象）", file=out)
+            for h in tc[:10]:
+                print(f"  L{h['line']} 「{h['cell']}」→ {' / '.join(h['parts'])}", file=out)
         if demoted:
             print(f"词表中 {len(demoted)} 条改动数字/单位/符号/否定词，已降为 review 只报告：", file=out)
             for d in demoted[:10]:
@@ -449,7 +522,7 @@ def main(argv: list[str] | None = None) -> int:
 
     clause_problems = "clauses" in report and any(
         report["clauses"][k] for k in ("gaps", "duplicates", "out_of_order"))
-    problems = bool(report["issue_count"]) or clause_problems or bool(
+    problems = bool(report["issue_count"]) or clause_problems or bool(report.get("table_cells")) or bool(
         ref is not None and (report["numbers"]["missing_vs_reference"] or report["numbers"]["extra_vs_reference"])
     )
     return 4 if args.strict and problems else 0
