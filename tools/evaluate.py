@@ -22,7 +22,8 @@ critical 列出"会改变工程含义"的错误：数字缺失/多出/比较符/
     python tools/evaluate.py --suite 样本集/ --run -o results.json      # 先用 pipeline 转换再评测
     python tools/evaluate.py --suite 样本集/ --baseline results.json    # 与上次结果比较，关键指标变差即失败
 
-样本目录：expected.md（必需）；source.pdf + case.json（pipeline 选项，可选）用于 --run；
+样本目录：expected.md 与 STATUS（必需，第一行以"已核对"开头才评测，其余跳过并列出）；
+source.pdf + case.json（pipeline 选项，可选）用于 --run；
 inbox/（可选）预先放好的扫描段结果，等于"冻结的引擎响应"，评测可离线复现；
 或直接放 result.md（不跑 pipeline，只评测）。原文件涉密或有版权时不要提交到公开仓库。
 
@@ -326,9 +327,31 @@ def run_case(case: Path, log) -> Path:
     return job
 
 
-def evaluate_suite(suite: Path, run: bool, log) -> dict[str, Any]:
-    cases = {}
-    for case in sorted(p for p in suite.iterdir() if p.is_dir() and (p / "expected.md").exists()):
+VERIFIED_RE = re.compile(r"^\s*(?:已核对|verified)\b", re.IGNORECASE)
+
+
+def case_verified(case: Path) -> tuple[bool, str]:
+    """样本目录的 STATUS 文件第一行以"已核对"（或 verified）开头才算金标准。"""
+    status = case / "STATUS"
+    if not status.exists():
+        return False, "缺 STATUS 文件"
+    first = (status.read_text(encoding="utf-8-sig").strip().splitlines() or [""])[0]
+    return (True, first) if VERIFIED_RE.match(first) else (False, f"STATUS 为「{first or '空'}」")
+
+
+def evaluate_suite(suite: Path, run: bool, log, include_unverified: bool = False) -> dict[str, Any]:
+    cases: dict[str, Any] = {}
+    skipped: dict[str, str] = {}
+    for case in sorted(p for p in suite.iterdir() if p.is_dir()):
+        if not (case / "expected.md").exists():
+            if (case / "expected.draft.md").exists():
+                skipped[case.name] = "只有 expected.draft.md，尚未定稿"
+            continue
+        ok, why = case_verified(case)
+        if not ok and not include_unverified:
+            skipped[case.name] = f"未核对（{why}）"
+            log(f"  {case.name}: 跳过，未核对（{why}）")
+            continue
         expected = (case / "expected.md").read_text(encoding="utf-8")
         if run and (case / "source.pdf").exists():
             target = run_case(case, log)
@@ -348,7 +371,12 @@ def evaluate_suite(suite: Path, run: bool, log) -> dict[str, Any]:
         if job is not None:
             r["cost"] = job_cost(job)
         cases[case.name] = r
-    return {"cases": cases, "summary": {k: headline(v) for k, v in cases.items() if "error" not in v}}
+    out = {"cases": cases, "summary": {k: headline(v) for k, v in cases.items() if "error" not in v}}
+    if skipped:
+        out["skipped"] = skipped
+    if include_unverified:
+        out["include_unverified"] = True  # 含未核对样本：结果不能当基线
+    return out
 
 
 def compare_baseline(current: dict, baseline: dict) -> list[str]:
@@ -396,6 +424,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--expected", help="金标准 Markdown")
     ap.add_argument("--suite", help="样本集目录（每个子目录一个样本）")
     ap.add_argument("--run", action="store_true", help="--suite 时先用 pipeline 转换 source.pdf")
+    ap.add_argument("--include-unverified", action="store_true",
+                    help="--suite 时也评测 STATUS 不是「已核对」的样本（仅用于调试，结果不能当基线）")
     ap.add_argument("--baseline", help="上次的样本集结果 JSON，关键指标变差时退出码 4")
     ap.add_argument("-o", "--output", help="把完整结果写入 JSON 文件")
     ap.add_argument("--json", action="store_true", help="以 JSON 输出到标准输出")
@@ -406,7 +436,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.suite:
-            res = evaluate_suite(Path(args.suite), args.run, log)
+            res = evaluate_suite(Path(args.suite), args.run, log, args.include_unverified)
             crit = sum(s["critical"] for s in res["summary"].values())
         else:
             if not args.result or not args.expected:
@@ -421,6 +451,9 @@ def main(argv: list[str] | None = None) -> int:
         log(f"错误: {e}")
         return 1
 
+    if baseline and baseline.get("include_unverified"):
+        log("错误: 基线结果含未核对样本（--include-unverified），不能用来比较")
+        return 1
     worse = compare_baseline(res, baseline) if baseline else []
     if baseline:
         res["baseline_regressions"] = worse
@@ -435,6 +468,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{name:<24}{h['critical']:>8}{f(h['numbers_recall']):>10}{f(h['clauses_recall']):>10}"
                   f"{h['identifiers_missing']:>8}{h['modal_changes']:>8}{f(h['table_cell_recall']):>10}"
                   f"{f(h['text_recall']):>10}")
+        for name, why in res.get("skipped", {}).items():
+            print(f"  跳过 {name}：{why}")
         for w in worse:
             print(f"  变差：{w}")
     else:

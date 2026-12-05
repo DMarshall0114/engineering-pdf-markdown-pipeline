@@ -89,10 +89,21 @@ def _make_suite(samples, root: Path) -> Path:
     (mixed / "inbox" / "s02_p4-7.md").write_text("4.1.1 扫描页条文，净距不应小于0.6m。\n", encoding="utf-8")
     (mixed / "expected.md").write_text("4.1.1 扫描页条文，净距不应小于0.6m。\n", encoding="utf-8")
 
+    for case in (eng, mixed):
+        (case / "STATUS").write_text("已核对 2026-12-05 测试\n", encoding="utf-8")
+    draft = root / "suite" / "draft_only"  # 草稿未定稿：跳过
+    draft.mkdir()
+    (draft / "expected.draft.md").write_text("3.1.1 x\n", encoding="utf-8")
+    pending = root / "suite" / "pending"  # 有 expected.md 但未核对：跳过
+    pending.mkdir()
+    (pending / "expected.md").write_text("3.1.1 x\n", encoding="utf-8")
+    (pending / "result.md").write_text("3.1.1 y\n", encoding="utf-8")
+    (pending / "STATUS").write_text("草稿，待人工核对\n", encoding="utf-8")
     only = root / "suite" / "precomputed"
     only.mkdir()
     (only / "expected.md").write_text("3.1.1 宽度2.5m\n", encoding="utf-8")
     (only / "result.md").write_text("3.1.1 宽度25m\n", encoding="utf-8")
+    (only / "STATUS").write_text("verified 2026-12-05\n", encoding="utf-8")
     return root / "suite"
 
 
@@ -107,6 +118,9 @@ def test_suite_run_replay_and_baseline(samples, tmp_path, monkeypatch, capsys):
     assert res["cases"]["mixed_replay"]["cost"]["status"] == "complete"  # inbox 回放后完整
     assert s["mixed_replay"]["numbers_recall"] == 1.0
     assert s["precomputed"]["critical"] == 1
+    assert set(s) == {"engineering", "mixed_replay", "precomputed"}
+    assert res["skipped"] == {"draft_only": "只有 expected.draft.md，尚未定稿",
+                              "pending": "未核对（STATUS 为「草稿，待人工核对」）"}
 
     # 引擎"退步"：同样的样本集，结果改坏一处 → 与基线比较失败
     def worse_engine(job, sid, seg):
@@ -117,3 +131,16 @@ def test_suite_run_replay_and_baseline(samples, tmp_path, monkeypatch, capsys):
     assert ev.main(["--suite", str(suite), "--run", "--baseline", str(base)]) == 4
     out = capsys.readouterr().out
     assert "变差：engineering: critical 0 → 1" in out
+
+
+def test_include_unverified_cannot_become_baseline(tmp_path, capsys):
+    case = tmp_path / "suite" / "a"
+    case.mkdir(parents=True)
+    (case / "expected.md").write_text("3.1.1 宽度2.5m\n", encoding="utf-8")
+    (case / "result.md").write_text("3.1.1 宽度2.5m\n", encoding="utf-8")
+    out = tmp_path / "dbg.json"
+    assert ev.main(["--suite", str(tmp_path / "suite"), "-o", str(out)]) == 0
+    assert json.loads(out.read_text(encoding="utf-8"))["skipped"] == {"a": "未核对（缺 STATUS 文件）"}
+    assert ev.main(["--suite", str(tmp_path / "suite"), "--include-unverified", "-o", str(out)]) == 0
+    assert "a" in json.loads(out.read_text(encoding="utf-8"))["summary"]
+    assert ev.main(["--suite", str(tmp_path / "suite"), "--baseline", str(out)]) == 1

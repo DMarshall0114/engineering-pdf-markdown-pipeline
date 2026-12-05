@@ -9,6 +9,9 @@
 - **pipeline**：OpenDataLoader 退回文本层时，原因里写明当前 Python 路径或 JAVA_HOME；manifest 记录 `python_executable`、`java_home`。
   来自 Mac 实测：doctor 与流水线用了不同的 Python，doctor 显示已安装、流水线却报未安装。
 
+- **evaluate `--suite`**：只评测 `STATUS` 第一行以"已核对"（或 verified）开头的样本，其余跳过并列在 `skipped`；
+  只有草稿的样本也跳过。`--include-unverified` 仅供调试，其结果被 `--baseline` 拒绝，防止把草稿误当金标准。
+
 ## v0.5.0（PR #4）
 
 主题：一条命令跑完、可续跑、结论明确；自动修正必须留下证据，且不得改动关键数据。
