@@ -8,7 +8,8 @@ evaluate.py - 端到端金标准评测：转换结果 vs 人工核对过的参�
     clauses      条文编号：漏条、多条、乱序（跨页串读、吞段）
     identifiers  标准号、图号、设备型号：缺失、多出（编号被拆开或误改）
     modal        强制性用词（严禁/不得/不应/应/宜/可……）逐条比对：同一条文里用词变了
-    tables       表格单元格：单元格召回/精确率、整行一致率（参数落错列、单位错配）
+    tables       表格单元格：单元格召回/精确率、整行一致率；按行标题对齐逐格比较（参数落错列、
+                 一格里上下两个值被拼在一起），不一致的单元格与缺失的行计入 critical
     text         正文句段召回/精确率（去掉空白、标点、Markdown 标记后比）
 
 critical 列出"会改变工程含义"的错误：数字缺失/多出/比较符/单位、漏条、编号缺失、用词变化。
@@ -219,11 +220,29 @@ def compare_tables(ref: list[tuple[str, ...]], got: list[tuple[str, ...]]) -> di
     hit = sum((rc & gc).values())
     rows_hit = sum((Counter(ref) & Counter(got)).values())
     bad_rows = [" | ".join(r) for r in (Counter(ref) - Counter(got)).elements()]
+    # 按行标题（第一列）对齐，逐格比较：参数落错列、一格里上下两个值被拼在一起等，数字都在也会报出
+    cell_diffs, rows_missing = [], []
+    pool: dict[str, list[tuple[str, ...]]] = {}
+    for r in got:
+        if r and r[0]:
+            pool.setdefault(r[0], []).append(r)
+    for r in ref:
+        if not r or not r[0]:
+            continue
+        cands = pool.get(r[0])
+        if not cands:
+            rows_missing.append(r[0])
+            continue
+        g = cands.pop(0)
+        for k, cell in enumerate(r[1:], 2):
+            other = g[k - 1] if k - 1 < len(g) else ""
+            if cell != other:
+                cell_diffs.append(f"{r[0]}[第{k}列]：{cell or '（空）'} → {other or '（空）'}")
     return {"rows": len(ref), "cells": sum(rc.values()),
             "cell_recall": round(hit / sum(rc.values()), 4) if rc else None,
             "cell_precision": round(hit / sum(gc.values()), 4) if gc else None,
             "row_exact": round(rows_hit / len(ref), 4) if ref else None,
-            "rows_not_matched": bad_rows[:20]}
+            "rows_not_matched": bad_rows[:20], "cell_diffs": cell_diffs[:50], "rows_missing": rows_missing[:20]}
 
 
 # ------------------------------------------------------------------ 正文
@@ -269,6 +288,8 @@ def evaluate(result_text: str, expected_text: str) -> dict[str, Any]:
         crit.append(f"条文乱序：{r['clauses']['out_of_order']} 处")
     crit += [f"编号缺失：{x}" for x in r["identifiers"]["missing"]]
     crit += [f"用词变化：{x}" for x in r["modal"]["changes"]]
+    crit += [f"表格单元格不一致：{x}" for x in r["tables"]["cell_diffs"]]
+    crit += [f"表格行缺失：{x}" for x in r["tables"]["rows_missing"]]
     r["critical_count"] = len(crit)
     r["critical"] = crit[:100]
     return r

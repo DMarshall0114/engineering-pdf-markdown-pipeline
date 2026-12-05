@@ -480,7 +480,15 @@ class Job:
     def stage_finish(self, log: Callable[[str], None]) -> dict:
         """合并 → 后处理 → 修正 → 质检 → frontmatter → report。代价小，每次 run/resume 都重做。"""
         from add_frontmatter import build_frontmatter
-        from qa_check import BUILTIN_RULES, apply_fixes_logged, check_clauses, load_dict, scan, scan_forbidden
+        from qa_check import (
+            BUILTIN_RULES,
+            apply_fixes_logged,
+            check_clauses,
+            check_table_cells,
+            load_dict,
+            scan,
+            scan_forbidden,
+        )
 
         opts = self.manifest["options"]
         segs = self.plan.get("pipeline_segments", [])
@@ -621,6 +629,13 @@ class Job:
             if cl["gaps"] or cl["duplicates"] or cl["out_of_order"]:
                 report["review_items"].append({"kind": "clause_breaks", "detail": f"条文跳号 {len(cl['gaps'])}、"
                                                f"重号 {len(cl['duplicates'])}、乱序 {len(cl['out_of_order'])}"})
+        merged_cells = check_table_cells(text)  # 表格总是检查：代价小，漏掉的后果大
+        if merged_cells:
+            qa["table_cells"] = merged_cells
+            sample = "、".join(f"L{h['line']}「{h['cell']}」" for h in merged_cells[:3])
+            report["review_items"].append({"kind": "table_merged_values", "lines": [h["line"] for h in merged_cells],
+                                           "detail": f"{len(merged_cells)} 个表格单元格疑似把上下两个值拼在一起"
+                                                     f"（如 {sample}），请对照原表确认各值的适用对象"})
         report["qa"] = qa
 
         # 内容台账：逐页核对原文字层是否进入结果

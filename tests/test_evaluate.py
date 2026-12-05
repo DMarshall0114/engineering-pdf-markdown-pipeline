@@ -167,3 +167,16 @@ def test_suite_with_nothing_scored_fails(tmp_path, capsys):
     assert ev.main(["--suite", str(tmp_path / "suite"), "-o", str(out)]) == 1
     assert "没有任何样本被评测" in capsys.readouterr().err
     assert json.loads(out.read_text(encoding="utf-8"))["skipped"]["a"].startswith("未核对")
+
+
+def test_table_cells_compared_by_row_header():
+    stacked = "不燃0.75/不燃0.50（上：厂房和仓库；下：民用建筑）"
+    head = "| 构件 | 一级 | 三级 |\n|---|---|---|\n"
+    ref = head + f"| 楼板 | 不燃1.50 | {stacked} |\n| 梁 | 不燃2.00 | 不燃1.00 |\n| 柱 | 不燃3.00 | 不燃2.00 |\n"
+    got = head + "| 楼板 | 不燃1.50 | 不燃0.75不燃0.50 |\n| 梁 | 不燃2.00 | 不燃1.00 |\n"
+    r = ev.evaluate(got, ref)
+    assert r["tables"]["cell_diffs"] == [f"楼板[第3列]：{stacked} → 不燃0.75不燃0.50"]
+    assert r["tables"]["rows_missing"] == ["柱"]
+    crit = "\n".join(r["critical"])
+    assert "表格单元格不一致：楼板[第3列]" in crit and "表格行缺失：柱" in crit
+    assert ev.evaluate(ref, ref)["critical_count"] == 0
