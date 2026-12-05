@@ -203,7 +203,8 @@ _BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
 
 def _cell(s: str) -> str:
     """规范化单元格：单元格内换行 <br> 当作分隔符"/"（一格上下两个值），其余标记与空白去掉。"""
-    return re.sub(r"\s+|\*\*|<[^>]+>", "", _BR_RE.sub("/", s))
+    s = re.sub(r"\s+|\*\*|<[^>]+>", "", _BR_RE.sub("/", s))
+    return re.sub(r"/{2,}", "/", s).strip("/")  # 格末多余的 <br>、连续换行不算差异
 
 
 def table_rows(text: str) -> list[tuple[str, ...]]:

@@ -313,3 +313,15 @@ def test_table_cells_multiline_html_and_br_separator():
          "| 梁 | 不燃1.00<br/>不燃0.50 |\n")
     hits = check_table_cells(t)
     assert [(h["line"], h["cell"]) for h in hits] == [(2, "不燃0.75不燃0.50")]  # <br> 分隔的两格不算
+
+
+def test_table_cells_real_opendataloader_row():
+    """实测 OpenDataLoader 输出：上下两值只隔一个空格，<br><br> 在格末。"""
+    t = ("|承重墙|不燃 3.00|不燃 2.50|不燃 2.00|难燃 0.50|\n"
+         "|楼板|不燃 1.50|不燃 1.00|不燃 0.75 不燃 0.50<br><br>|难燃 0.50 可燃<br><br>|\n"
+         "|屋顶承重构件|不燃 1.50|不燃 1.00|难燃 0.50|可燃|\n"
+         "|疏散楼梯|不燃 1.50|不燃 1.00|不燃 0.75 不燃 0.50<br><br>|可燃|\n"
+         "|梁|A<br>B|不燃 1.00<br>不燃 0.50|\n")
+    hits = check_table_cells(t)
+    assert [(h["line"], h["cell"]) for h in hits] == [(2, "不燃0.75不燃0.50"), (2, "难燃0.50可燃"),
+                                                      (4, "不燃0.75不燃0.50")]

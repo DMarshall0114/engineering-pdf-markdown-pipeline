@@ -185,3 +185,8 @@ def test_table_cells_compared_by_row_header():
 def test_br_in_cell_kept_as_separator():
     rows = ev.table_rows("| 楼板 | 不燃0.75<br>不燃0.50 |\n<table><tr><td>梁</td><td>A<br/>B</td></tr></table>")
     assert rows == [("楼板", "不燃0.75/不燃0.50"), ("梁", "A/B")]
+
+
+def test_trailing_br_is_not_a_difference():
+    rows = ev.table_rows("|楼板|不燃 0.75 不燃 0.50<br><br>|\n|梁|不燃1.00<br><br>不燃0.50|\n")
+    assert rows == [("楼板", "不燃0.75不燃0.50"), ("梁", "不燃1.00/不燃0.50")]

@@ -321,8 +321,10 @@ _LABEL_NUM_RE = re.compile(r"[\u4e00-\u9fff]{1,6}[≥≤<>]?\d+(?:\.\d+)?(?:[A-Z
 
 
 def _clean_cell(c: str) -> str:
-    """单元格内换行 <br> 视为分隔符"/"，其余 HTML 标记去掉。"""
-    return re.sub(r"<[^>]+>", "", re.sub(r"<br\s*/?>", "/", c, flags=re.IGNORECASE)).strip()
+    """单元格内换行 <br> 视为分隔符"/"，其余 HTML 标记去掉；首尾的分隔符不算（引擎常在格末多加 <br>），
+    连续分隔符合并。"""
+    c = re.sub(r"<[^>]+>", "", re.sub(r"<br\s*/?>", "/", c, flags=re.IGNORECASE))
+    return re.sub(r"\s*/[\s/]*", "/", c).strip().strip("/").strip()
 
 
 def table_cells(text: str) -> list[tuple[int, str]]:
@@ -366,7 +368,8 @@ def check_table_cells(text: str) -> list[dict]:
     hits = []
     for ln, c in cells:
         cell = re.sub(r"\s+|\*\*", "", c)
-        if not (4 <= len(cell) <= 40) or not re.search(r"\d", cell) or re.search(r"[/／、；;]", cell):  # 已分隔的不算
+        # 两值之间已有明确分隔符（/、；）的不算；只隔空格的照样检查——上下两行被压成一行
+        if not (4 <= len(cell) <= 40) or not re.search(r"\d", cell) or re.search(r"[/／、；;]", cell):
             continue
         parts = _split_values(cell, vocab)
         if parts:
