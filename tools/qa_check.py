@@ -320,16 +320,22 @@ _TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
 _LABEL_NUM_RE = re.compile(r"[\u4e00-\u9fff]{1,6}[≥≤<>]?\d+(?:\.\d+)?(?:[A-Za-z%‰℃°]{1,4})?")
 
 
+def _clean_cell(c: str) -> str:
+    """单元格内换行 <br> 视为分隔符"/"，其余 HTML 标记去掉。"""
+    return re.sub(r"<[^>]+>", "", re.sub(r"<br\s*/?>", "/", c, flags=re.IGNORECASE)).strip()
+
+
 def table_cells(text: str) -> list[tuple[int, str]]:
-    """(行号, 单元格文本) —— Markdown 管道表与 HTML 表格。"""
+    """(行号, 单元格文本) —— Markdown 管道表与 HTML 表格（HTML 表格可跨多行）。"""
     out = []
     for ln, line in enumerate(text.split("\n"), 1):
         s = line.strip()
         if s.startswith("|") and not _TABLE_SEP_RE.match(s):
-            out += [(ln, c.strip()) for c in s.strip("|").split("|")]
-        for tr in _TABLE_ROW_RE.findall(line):
-            out += [(ln, re.sub(r"<[^>]+>", "", c).strip()) for c in _TABLE_CELL_RE.findall(tr)]
-    return out
+            out += [(ln, _clean_cell(c)) for c in s.strip("|").split("|")]
+    for tr in _TABLE_ROW_RE.finditer(text):
+        ln = text.count("\n", 0, tr.start()) + 1
+        out += [(ln, _clean_cell(c)) for c in _TABLE_CELL_RE.findall(tr.group(1))]
+    return sorted(out, key=lambda x: x[0])
 
 
 def _split_values(cell: str, vocab: set[str]) -> list[str] | None:
@@ -360,7 +366,7 @@ def check_table_cells(text: str) -> list[dict]:
     hits = []
     for ln, c in cells:
         cell = re.sub(r"\s+|\*\*", "", c)
-        if not (4 <= len(cell) <= 40) or not re.search(r"\d", cell):
+        if not (4 <= len(cell) <= 40) or not re.search(r"\d", cell) or re.search(r"[/／、；;]", cell):  # 已分隔的不算
             continue
         parts = _split_values(cell, vocab)
         if parts:

@@ -198,8 +198,12 @@ _TD_RE = re.compile(r"<t[dh][^>]*>(.*?)</t[dh]>", re.DOTALL | re.IGNORECASE)
 _SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
 
 
+_BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+
+
 def _cell(s: str) -> str:
-    return re.sub(r"\s+|\*\*|<[^>]+>", "", s)
+    """规范化单元格：单元格内换行 <br> 当作分隔符"/"（一格上下两个值），其余标记与空白去掉。"""
+    return re.sub(r"\s+|\*\*|<[^>]+>", "", _BR_RE.sub("/", s))
 
 
 def table_rows(text: str) -> list[tuple[str, ...]]:

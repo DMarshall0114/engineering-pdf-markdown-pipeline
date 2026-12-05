@@ -180,3 +180,8 @@ def test_table_cells_compared_by_row_header():
     crit = "\n".join(r["critical"])
     assert "表格单元格不一致：楼板[第3列]" in crit and "表格行缺失：柱" in crit
     assert ev.evaluate(ref, ref)["critical_count"] == 0
+
+
+def test_br_in_cell_kept_as_separator():
+    rows = ev.table_rows("| 楼板 | 不燃0.75<br>不燃0.50 |\n<table><tr><td>梁</td><td>A<br/>B</td></tr></table>")
+    assert rows == [("楼板", "不燃0.75/不燃0.50"), ("梁", "A/B")]

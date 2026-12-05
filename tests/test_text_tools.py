@@ -305,3 +305,11 @@ def test_table_cells_with_two_values_joined():
     assert [(h["line"], h["cell"]) for h in hits] == [(4, "不燃0.75不燃0.50"), (4, "难燃0.50可燃"),
                                                       (7, "不燃1.00不燃0.50")]
     assert hits[1]["parts"] == ["难燃0.50", "可燃"]
+
+
+def test_table_cells_multiline_html_and_br_separator():
+    t = ("<table>\n<tr>\n<td>楼板</td>\n<td>不燃1.50</td>\n<td>不燃0.75不燃0.50</td>\n</tr>\n"
+         "<tr><td>疏散楼梯</td><td>不燃1.00</td><td>不燃0.75<br>不燃0.50</td></tr>\n</table>\n"
+         "| 梁 | 不燃1.00<br/>不燃0.50 |\n")
+    hits = check_table_cells(t)
+    assert [(h["line"], h["cell"]) for h in hits] == [(2, "不燃0.75不燃0.50")]  # <br> 分隔的两格不算
