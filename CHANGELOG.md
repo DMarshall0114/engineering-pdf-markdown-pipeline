@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## Unreleased（合并后）
+
+- **pipeline `--ocr-engine local`**：刚 `mineru server start/restart` 时服务要加载模型，parse 报 "not ready"。
+  现在遇到这种情况每 15 秒重试、最多等 5 分钟，不再直接判失败；仍未就绪时提示"服务仍在启动，确认就绪后 resume"，
+  只有真正未运行时才提示 `mineru server start`。来自 Mac 实测：重启服务后立即解析失败。
+
+## v0.5.0（PR #4）
 
 主题：一条命令跑完、可续跑、结论明确；自动修正必须留下证据，且不得改动关键数据。
 

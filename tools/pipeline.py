@@ -221,6 +221,8 @@ def extract_cloud(job: Job, sid: str, seg: dict) -> dict:
     return res
 
 
+MINERU_READY_WAIT, MINERU_READY_POLL = 300, 15  # 服务未就绪时最多等 5 分钟，每 15 秒重试
+_MINERU_NOT_READY_RE = re.compile(r"not ready|未就绪|starting up", re.IGNORECASE)
 _MINERU_PAGE_RE = re.compile(r"<!--\s*page\s+(\d+)\s+of\s+\d+\s*-->", re.IGNORECASE)
 
 
@@ -265,11 +267,22 @@ def extract_local(job: Job, sid: str, seg: dict) -> dict:
                   "--tier", opts.get("mineru_tier") or "basic", "--format", "markdown",
                   "--wait", str(wait), "-o", str(out)]
     assert "--remote" not in argv
-    code, log = run_text(argv, timeout=wait + 120)
+    # 刚 start/restart 的服务要先加载模型，期间报 "not ready"：等一会儿再试，不算失败
+    deadline = time.monotonic() + int(opts.get("mineru_ready_wait", MINERU_READY_WAIT))
+    while True:
+        code, log = run_text(argv, timeout=wait + 120)
+        if code == 0 or not _MINERU_NOT_READY_RE.search(log) or time.monotonic() >= deadline:
+            break
+        time.sleep(MINERU_READY_POLL)
     (work / "mineru.log").write_text(" ".join(argv) + "\n\n" + log, encoding="utf-8")
     if code != 0 or not out.exists():
         tail = " ".join(log.strip().splitlines()[-3:])[:300]
-        hint = "；本地服务未运行时先执行 mineru server start" if "server" in log.lower() or "服务" in log else ""
+        if _MINERU_NOT_READY_RE.search(log):
+            hint = "；服务仍在启动（加载模型），用 mineru server status 确认就绪后 resume"
+        elif re.search(r"not running|未运行", log, re.IGNORECASE):
+            hint = "；本地服务未运行，先执行 mineru server start"
+        else:
+            hint = ""
         return {"status": FAILED, "error": f"mineru parse 退出码 {code}：{tail}{hint}"}
     text, marked = normalize_page_markers(out.read_text(encoding="utf-8"), seg["start"], seg["end"])
     return {"status": DONE, "engine_used": "mineru-local", "text": text, "page_markers": marked}
