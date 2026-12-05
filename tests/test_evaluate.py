@@ -139,8 +139,31 @@ def test_include_unverified_cannot_become_baseline(tmp_path, capsys):
     (case / "expected.md").write_text("3.1.1 宽度2.5m\n", encoding="utf-8")
     (case / "result.md").write_text("3.1.1 宽度2.5m\n", encoding="utf-8")
     out = tmp_path / "dbg.json"
-    assert ev.main(["--suite", str(tmp_path / "suite"), "-o", str(out)]) == 0
+    assert ev.main(["--suite", str(tmp_path / "suite"), "-o", str(out)]) == 1  # 一个都没评：失败
     assert json.loads(out.read_text(encoding="utf-8"))["skipped"] == {"a": "未核对（缺 STATUS 文件）"}
     assert ev.main(["--suite", str(tmp_path / "suite"), "--include-unverified", "-o", str(out)]) == 0
     assert "a" in json.loads(out.read_text(encoding="utf-8"))["summary"]
     assert ev.main(["--suite", str(tmp_path / "suite"), "--baseline", str(out)]) == 1
+
+
+def test_verified_status_wordings(tmp_path):
+    case = tmp_path / "c"
+    case.mkdir()
+    ok = ["已核对 2026-12-05 张工", "已人工核对", "已人工核对2026-12-05", "人工已核对", "核对完成", "已校核",
+          "verified 2026-12-05", "Verified"]
+    bad = ["草稿，待人工核对", "待核对", "未核对", "unverified", "verifiedx", ""]
+    for text, want in [(t, True) for t in ok] + [(t, False) for t in bad]:
+        (case / "STATUS").write_text(text + "\n", encoding="utf-8")
+        assert ev.case_verified(case)[0] is want, text
+
+
+def test_suite_with_nothing_scored_fails(tmp_path, capsys):
+    case = tmp_path / "suite" / "a"
+    case.mkdir(parents=True)
+    (case / "expected.md").write_text("3.1.1 x\n", encoding="utf-8")
+    (case / "result.md").write_text("3.1.1 x\n", encoding="utf-8")
+    (case / "STATUS").write_text("草稿，待人工核对\n", encoding="utf-8")
+    out = tmp_path / "r.json"
+    assert ev.main(["--suite", str(tmp_path / "suite"), "-o", str(out)]) == 1
+    assert "没有任何样本被评测" in capsys.readouterr().err
+    assert json.loads(out.read_text(encoding="utf-8"))["skipped"]["a"].startswith("未核对")

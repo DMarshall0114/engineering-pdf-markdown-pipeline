@@ -327,11 +327,12 @@ def run_case(case: Path, log) -> Path:
     return job
 
 
-VERIFIED_RE = re.compile(r"^\s*(?:已核对|verified)\b", re.IGNORECASE)
+# 认可的写法：已核对、已人工核对、人工已核对、核对完成、已校核、verified；"待（人工）核对"等不算
+VERIFIED_RE = re.compile(r"^\s*(?:已(?:人工)?(?:核对|校核)|人工已核对|核对完成|verified(?![a-z]))", re.IGNORECASE)
 
 
 def case_verified(case: Path) -> tuple[bool, str]:
-    """样本目录的 STATUS 文件第一行以"已核对"（或 verified）开头才算金标准。"""
+    """样本目录的 STATUS 文件第一行以"已核对""已人工核对"等（或 verified）开头才算金标准。"""
     status = case / "STATUS"
     if not status.exists():
         return False, "缺 STATUS 文件"
@@ -438,6 +439,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.suite:
             res = evaluate_suite(Path(args.suite), args.run, log, args.include_unverified)
             crit = sum(s["critical"] for s in res["summary"].values())
+            if not res["cases"]:
+                log("错误: 没有任何样本被评测（见上方跳过原因）。STATUS 第一行需以「已核对」「已人工核对」等开头，"
+                    "且样本目录有 expected.md")
+                if args.output:
+                    Path(args.output).write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n",
+                                                 encoding="utf-8")
+                return 1
         else:
             if not args.result or not args.expected:
                 ap.error("需要 result 与 --expected，或者 --suite")

@@ -34,7 +34,7 @@ python tools/evaluate.py result.md --expected 金标准.md --json --strict
 ├─ gb50157_ch3/
 │  ├─ source.pdf      原文件（只放本机，不提交公开仓库）
 │  ├─ expected.md     金标准：人工逐条核对过的 Markdown
-│  ├─ STATUS          第一行以"已核对"开头才参与评测（如：已核对 2026-12-05 张工）
+│  ├─ STATUS          第一行以"已核对""已人工核对""核对完成""已校核"或 verified 开头才参与评测
 │  ├─ case.json       pipeline 选项，如 {"headings": true, "figures": "crop"}（可选）
 │  └─ inbox/          扫描段的冻结结果 <段ID>.md（可选，见下）
 └─ 某报告_表格页/
@@ -50,7 +50,7 @@ python tools/evaluate.py --suite 样本集/ --run --baseline results-v0.5.json  
 - **离线回放**：扫描段放进 `inbox/<段ID>.md`（段 ID 先用 `pipeline.py run --plan-only` 看），评测不联网、可复现，
   比较的是本项目后处理与质检的改动，而不是云端模型的随机波动。要评测引擎本身，就不放 inbox，用 `case.json` 设
   `"ocr_engine": "cloud"`，并把结果 JSON 连同日期、引擎版本一起保存。
-- **只评测已核对的样本**：没有 `STATUS`、或第一行不是"已核对"的样本一律跳过并在结果 `skipped` 中列出；
+- **只评测已核对的样本**：没有 `STATUS`、或第一行不是"已核对"一类写法的样本一律跳过；一个样本都没评到时退出码 1并在结果 `skipped` 中列出；
   只有 `expected.draft.md` 的样本也跳过。调试时可加 `--include-unverified`，但这样的结果不能当基线（`--baseline` 会拒绝）。
 - **基线比较**：critical、编号缺失、用词变化增多，或数字/条文/表格/正文召回下降，都算变差。
 
