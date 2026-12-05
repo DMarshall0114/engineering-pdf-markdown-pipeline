@@ -1,14 +1,17 @@
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from add_frontmatter import build_frontmatter
 from clean_transcript import clean_text, clean_transcript_text, is_watermark_line
 from qa_check import (
     BUILTIN_RULES,
     apply_fixes,
+    apply_fixes_logged,
     check_clauses,
     compare_numbers,
     group_issues,
+    load_dict,
     scan,
     scan_forbidden,
     text_stats,
@@ -198,3 +201,93 @@ def test_qa_cli_output_is_compact(tmp_path, capsys):
     assert rep["issue_count"] == 600 and "issues" not in rep
     assert qa_main([str(f), "--json", "--full"]) == 0
     assert len(json.loads(capsys.readouterr().out)["issues"]) == 600
+
+
+# ------------------------------------------------------------ qa_check：自动修正留证据、受保护内容不自动改
+def test_fix_log_records_each_change():
+    text = "第一行设汁说明\n通凤系统与排凤\n再次设汁"
+    fixed, changes = apply_fixes_logged(text, BUILTIN_RULES)
+    assert fixed == "第一行设计说明\n通风系统与排风\n再次设计"
+    assert [(c["line"], c["before"], c["after"]) for c in changes] == [
+        (1, "设汁", "设计"), (2, "通凤", "通风"), (2, "排凤", "排风"), (3, "设汁", "设计")]
+    assert changes[0]["context"] == "第一行设汁说明" and changes[0]["note"]
+    assert apply_fixes(text, BUILTIN_RULES) == (fixed, 4)
+
+
+def test_user_dict_demotes_protected_changes(tmp_path):
+    d = tmp_path / "terms.tsv"
+    d.write_text("\n".join([
+        "# 注释",
+        "3号线通凤\t3号线通风",  # 数字未变 → 仍可自动改
+        "0.5m\t5m",              # 改数字
+        "间距mm\t间距m",          # 改单位
+        "不应设置\t应设置",        # 删否定词
+        "≥10\t>10",              # 改比较符号
+        "GB50157\tGB 50157",      # 只加空格，字母数字不变 → 可改
+    ]) + "\n", encoding="utf-8")
+    demoted: list[dict] = []
+    rules = load_dict(str(d), demoted)
+    assert [r.level for r in rules] == ["fix", "review", "review", "review", "review", "fix"]
+    assert [x["match"] for x in demoted] == ["0.5m", "间距mm", "不应设置", "≥10"]
+    assert demoted[0]["source"].endswith(":3")
+    text = "间距0.5m，不应设置，≥10，3号线通凤，GB50157"
+    fixed, n = apply_fixes(text, rules)
+    assert fixed == "间距0.5m，不应设置，≥10，3号线通风，GB 50157" and n == 2
+
+
+def test_qa_cli_fix_writes_log_and_refuses_overwrite(tmp_path, capsys):
+    src = tmp_path / "a.md"
+    src.write_text("混泥土强度\n设汁说明\n", encoding="utf-8")
+    d = tmp_path / "t.tsv"
+    d.write_text("C30\tC35\n", encoding="utf-8")
+
+    assert qa_main([str(src), "--fix", "-o", str(src)]) == 1  # 不得覆盖原稿
+    assert "不得覆盖" in capsys.readouterr().err
+    assert src.read_text(encoding="utf-8") == "混泥土强度\n设汁说明\n"
+
+    out = tmp_path / "a.fixed.md"
+    assert qa_main([str(src), "--fix", "-o", str(out), "--dict", str(d), "--json"]) == 0
+    rep = json.loads(capsys.readouterr().out)
+    assert out.read_text(encoding="utf-8") == "混凝土强度\n设计说明\n"
+    assert rep["fixed"] == 2 and rep["fix_log"] == f"{out}.fixes.json"
+    assert rep["demoted_rules"][0]["match"] == "C30"
+    log = json.loads(Path(f"{out}.fixes.json").read_text(encoding="utf-8"))
+    got = [(c["line"], c["before"], c["after"]) for c in log["changes"]]
+    assert got == [(1, "混泥土", "混凝土"), (2, "设汁", "设计")]
+
+    custom = tmp_path / "log.json"
+    assert qa_main([str(src), "--fix", "--fix-log", str(custom)]) == 0
+    cap = capsys.readouterr()
+    assert cap.out == "混凝土强度\n设计说明\n" and "「设汁」→「设计」" in cap.err
+    assert json.loads(custom.read_text(encoding="utf-8"))["output"] == "-"
+
+    assert qa_main([str(src), "--fix-log", str(custom)]) == 1  # 没有 --fix
+
+
+def test_clause_explanation_heading_variants():
+    body = "1.0.1 甲\n1.0.2 乙\n2.0.1 丙\n"
+    for head in ("# 条文说明", "附：条文说明", "## 《建筑防火通用规范》GB 55037-2022 条文说明", "**条 文 说 明**"):
+        r = check_clauses(body + head + "\n" + body)
+        assert r["sections"] == 2 and not r["duplicates"], head
+    r = check_clauses(body + "具体做法见本规范条文说明\n" + body)  # 句中提到不算分隔
+    assert r["sections"] == 1 and len(r["duplicates"]) == 3
+
+
+def test_clause_restart_detected_without_heading():
+    body = "\n".join(f"{a}.0.{b} 条文" for a in (1, 2, 3) for b in (1, 2, 3)) + "\n"
+    r = check_clauses(body + "（某种未识别的说明标题）\n" + body)
+    assert r["sections"] == 2 and r["restarts_detected"] == 1 and not r["duplicates"]
+    r = check_clauses("1.0.1 甲\n1.0.2 乙\n1.0.1 重复\n")  # 不到一轮：仍是重号
+    assert r["duplicates"] == ["1.0.1 (L3)"]
+
+
+def test_loose_explanation_heading():
+    body = "1.0.1 甲\n1.0.2 乙\n"
+    assert check_clauses(body + "建筑防火通用规范 条文说明\n" + body)["sections"] == 2
+    assert check_clauses(body + "> **GB 55037—2022 条文说明（附）**\n" + body)["sections"] == 2
+
+
+def test_gaps_in_explanation_part_are_not_problems():
+    main = "1.0.1 甲\n1.0.2 乙\n1.0.3 丙\n2.0.1 丁\n2.0.2 戊\n"
+    r = check_clauses(main + "条文说明\n1.0.1 说明\n1.0.3 说明\n2.0.2 说明\n")
+    assert r["gaps"] == [] and r["gaps_in_explanation"] == ["1.0.2", "2.0.1"]

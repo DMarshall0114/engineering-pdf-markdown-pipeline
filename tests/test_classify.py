@@ -222,3 +222,16 @@ def test_cli_output_file_with_brief_stdout(samples, tmp_path, capsys):
     assert b["recommended_engine"] == "split" and b["segments"] == full["segments"]
     assert b["page_runs"].startswith("1-3 text; 4-6 scan")
     assert len(stdout) < len(json.dumps(full, ensure_ascii=False)) / 3
+
+
+def test_repeated_full_page_background_is_not_a_figure(samples, backend):
+    r = inspect_pdf(samples["spec_background"], backend=backend, include_pages=True)
+    assert r["recommended_engine"] == "opendataloader-fast"
+    assert "figure_pages" not in r and r["background_figures"][0]["pages"] == 5
+    assert all(not p["figures"] and "整页背景/水印图已排除" in p["signals"] for p in r["pages"])
+
+
+def test_slides_with_same_position_figures_are_kept(samples, backend):
+    """幻灯片每页同一位置的插图不是背景：不到整页大小，不排除。"""
+    r = inspect_pdf(samples["slides"], backend=backend)
+    assert r["figure_pages"] == [1, 2, 3, 4] and "background_figures" not in r

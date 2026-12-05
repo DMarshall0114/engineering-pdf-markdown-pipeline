@@ -1,5 +1,71 @@
 # Changelog
 
+## Unreleased
+
+主题：一条命令跑完、可续跑、结论明确；自动修正必须留下证据，且不得改动关键数据。
+
+### 新增
+- **pipeline.py（统一入口）**：`run` / `resume` / `status`。探测 → 按页段转换 → 合并 → 后处理 → 质检 → frontmatter，
+  全部记录在任务目录（`manifest.json`、`plan.json`、`state.json`、`segments/`、`inbox/`、`result.raw.md`、`result.md`、`report.json`）。
+  - 每个页段完成即落盘，中断后 `resume` 只处理未完成的段；原文件 SHA-256 变化时拒绝续跑。
+  - 结论 `complete` / `partial` / `failed` 与 `review_required` 分开；退出码 0 / 2 / 3，`--strict` 时需复核返回 4。
+  - 缺失页段在 `result.md` 中留醒目标记，不悄悄跳过；每段前有 `<!-- 段ID · 页码 · 引擎 -->` 来源注释，文本层直抽时逐页标页码。
+  - 文本页段：OpenDataLoader（只送该页段，不送整本）；不可用时退回 PDF 文本层直抽并列入复核项（`--no-fallback` 关闭）。
+  - 扫描/图纸页段：默认等待人工结果放入 `inbox/`；`--ocr-engine cloud` 调用 `mineru_cloud.py`，白名单拒绝的段默认不重试。
+  - `--fix` 只改正文，不改 frontmatter；修改记录的行号对应最终 `result.md`。
+- **内容台账（ledger.py → `ledger.json`）**：逐页把原 PDF 文字层的句子与最终结果对照（去掉空白、标点、Markdown/HTML
+  标记后按页序窗口匹配，别处的重复句不能把丢掉的页"凑"回来），每页落到 output / incomplete / lost / excluded /
+  not_converted / unverified，并列出找不到的句子与结果行号。文本页大图记为 not_recognized；MinerU 云端结果按
+  `content_list.json` 逐块核对。缺失页进入 `review_items`（`content_coverage`）。只核对已发现的内容，局限写在台账里。
+- **静态复核页（review_html.py → `review.html`）**：只放需要人看的页，原页渲染图（未识别大图画框）与缺失句子、结果摘录左右对照，
+  外加结论、复核项、质检问题表；深浅色自适应，窄屏单栏。`python tools/review_html.py 任务目录` 可单独重建。
+- **端到端评测（evaluate.py）**：结果 vs 金标准，分项报告数字与单位（缺失/多出/比较符变/单位变/数值变）、条文（漏条/乱序）、
+  标准号/图号/型号、强制性用词逐条比对、表格单元格与整行一致率、正文召回/精确率；任务目录另报耗时与复核量。
+  `--suite` 批量评测（`--run` 先转换；`inbox/` 冻结扫描段结果实现离线回放），`--baseline` 与上次结果比较，变差退出码 4。
+  说明见 `docs/evaluation.md`。
+- **区域级补识别（figures.py，`pipeline.py --figures crop|cloud|off`）**：文本页大图按外接框裁图保留并按页插回 `result.md`；
+  `cloud` 把裁图合成 PDF 交 MinerU 强制 OCR，文字以"区域识别，未经核对"引用块插在图下。原文件不过白名单/命中排除名单时裁图不上传。
+  已识别的图 `resume` 时不重复上传；台账与复核页显示每张图的状态。
+- **_pdfbackend**：`render_png()` 支持 `clip`（可视页面坐标，两个后端一致）。
+- **pipeline `--ocr-engine local`**：调用本机 MinerU 4.x 的 `mineru parse <pdf> --pages a-b --tier <档位> --wait <秒>`，
+  只传该页段（默认只解析前 10 页的坑已避开），从不加 `--remote`；服务未启动时该段失败并提示 `mineru server start`，
+  `resume` 可重试。新增 `--mineru-cmd`、`--mineru-tier`（默认 basic）、`--mineru-wait`（默认 3600 秒），`resume` 可覆盖。
+  4.x 的 parse 无强制 OCR 选项：含隐形 OCR 层的扫描页列入 `confirm_forced_ocr` 复核项。
+- **本地 MinerU 逐页标记**：不再加 `--no-marker`；MinerU 4.x 的 `<!-- page N of M -->` 统一转成 `<!-- page N -->`
+  （原 PDF 页码，相对页码自动换算）。大图可插回对应页，台账与复核页可按页定位。
+- **内容台账：扫描页按页核对**：结果带逐页标记时，含隐形 OCR 层的页按"结果汉字数 / 旧 OCR 层汉字数"判断
+  （≥0.8 已输出，0.4~0.8 部分缺失，<0.4 大部分缺失，>1.5 提示串页；旧层错字多，只比数量不比内容）；
+  结果中整页为空的扫描页列入复核项 `pages_empty_in_result`。
+- **qa_check `--clauses`**：条文说明部分只解释部分条文，其中的跳号放进 `gaps_in_explanation`，不再计入 `gaps`。
+  来自 Mac 实测：GB 55037 拆出条文说明后，49 个"跳号"都在条文说明里。
+- **内容台账：与旧 OCR 层的一致率**：含隐形 OCR 层的页记录 `layer_exact`（旧层句段在本页结果中原样出现的比例），
+  汇总为 `ocr_layer_exact_match`，并写进 `confirm_forced_ocr` 复核项：接近 100% 可能沿用了旧层，明显低于 100% 说明重新识别过。
+- **复核页：扫描件抽查**：无法自动核对的页里，能在结果中定位的均匀抽 5 页，左右对照并标"抽查"。
+- **qa_check `--clauses`**：编号走过一轮后又从全文第一条（如 1.0.1）重新开始时自动分段（报告 `restarts_detected`），
+  条文说明标题写法认不出时也不再整段报重号；另放宽标题识别（不超过 40 字、含"条文说明"、不是句子）。
+- **qa_check `--clauses`**：识别"附：条文说明""《××规范》GB 55037-2022 条文说明"等标题写法，条文说明部分重新编号不再被报成重号。
+  来自 Mac 实测：GB 55037 经本地 MinerU 转换后报重号 186 处。
+- **文档**：本地 MinerU 处理不能外传的文件时，先把 `parse_server.remote.url` 指向不可达地址（实测本地解析不受影响）。
+- **classify**：文本页上近乎整页（≥85%）、且在 ≥3 页并占文本页一半以上的同一位置重复出现的图，判为页面背景/水印，
+  不再列入 figures（结果新增 `background_figures`）。来自 Mac 实测：某电子版规范每页一张整页底图，被当成 142 张"大图"。
+  幻灯片每页同一位置的插图不到整页大小，不受影响。
+- **内容台账**：原文中只出现一次的句段，在结果别处找到时记为 `moved`（引擎把表格、图注排到了别处），算已输出；
+  原文中重复的句段仍按页序窗口判断。来自 Mac 实测：OpenDataLoader 结果中一页因 4 个句段被排到别处而误报"部分缺失"。
+- 合成样本新增 `engineering`（数字单位、比较符、标准号、型号、强制性用词）。
+- **_pdfbackend**：新增轻量的 `text()`（只取文字层）与 `render_png()`（pypdfium2 后端需要 Pillow，没有时复核页不配图）。
+- **qa_check**：`--fix` 记录每一处替换（行号、原文、新值、规则、上下文）。有 `-o` 时自动写 `<输出>.fixes.json`，
+  也可用 `--fix-log` 指定路径；终端/JSON 报告新增按错词合并的 `fix_groups`，`--full` 附逐处明细 `fix_changes`。
+
+### 变更
+- **qa_check**：`--dict` 词表中错词与正词的数字、字母（单位/型号/标准号）、比较与数值符号、否定/情态词
+  （不、无、非、未、应、宜、可……）不完全一致的条目，降为 review 级只报告，不再自动替换；报告新增 `demoted_rules`。
+  例：`3号线通凤→3号线通风` 照常修正；`0.5m→5m`、`mm→m`、`不应→应`、`≥→>` 只报告。
+- **qa_check**：`--fix -o` 指向输入文件本身时拒绝执行（退出码 1），原始抽取稿必须保留。
+
+### 兼容性
+- `apply_fixes()` 签名与返回值不变；新增 `apply_fixes_logged()` 返回逐处修改记录。
+- 词表中原先会被自动替换的"改数字/单位/否定词"条目现在只报告，如确需替换请人工处理。
+
 ## v0.4.0
 
 主题：给 Agent 用时更准、更省 token。

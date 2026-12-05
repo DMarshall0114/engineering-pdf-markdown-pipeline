@@ -30,6 +30,31 @@ python $REPO/tools/doctor.py --strict --json   # 关键项不满足时退出码 
 - 没有 MinerU CLI、也没有云 API token → 扫描页只标记出来，交给用户用 MinerU 图形版处理；
 - 不调用不存在的脚本或命令，不编造识别结果。
 
+## 统一入口（单个文件优先用它）
+
+```bash
+python $REPO/tools/pipeline.py run 文件.pdf -o 任务目录 --headings --clauses --fix --strict
+```
+
+- 只看终端摘要和 `report.json`，不要读 `result.md` 全文：`status`、`review_required`、`reasons`（未完成的段与原因）、
+  `review_items`（需核对的段/页）、`qa.issue_groups`。
+- 内容是否完整看 `report.json` 的 `ledger.by_status` 与 `content_coverage` 复核项；要看某页缺了什么，
+  读 `ledger.json` 里该页的 `missing_samples`（不要读整个 ledger）。`review.html` 是给人看的，Agent 不必打开。
+- `partial`：按 `reasons` 里的提示把扫描段交给 MinerU，结果存为 `任务目录/inbox/<段ID>.md`，再 `resume 任务目录`。
+  不要自己编造缺失页段的内容，也不要把 `partial` 汇报成完成。
+- 文本页大图默认裁图插回结果（`--figures crop`）；白名单内可 `--figures cloud` 识别图中文字。
+  图中文字是"区域识别，未经核对"，图纸的尺寸与对象关系不能据此认定，汇报时照实说。
+- 用户给了金标准时：`python $REPO/tools/evaluate.py 任务目录 --expected 金标准.md --strict`，
+  汇报 `critical` 列表，不要只报召回率。
+- 本机有 MinerU 4.x 时：先 `mineru server start`，再 `--ocr-engine local`（或 `resume 任务目录 --ocr-engine local`）。
+  不要自己调用 `mineru parse --remote`：那会上传到官方远程服务，绕过白名单。
+  文件不在云白名单内时，先 `mineru config get parse_server.remote.url` 记下原值，再设为 `http://127.0.0.1:9` 并
+  `mineru server restart`，处理完恢复原值。不确定时先问用户。
+- `--clauses` 只给规范类文档加；指南、问答类文档的条文号多是引用，跳号不是错误。
+- 云端处理：`--ocr-engine cloud`（或 `resume 任务目录 --ocr-engine cloud`），白名单规则同第 2 节。
+- 退出码：0 complete；1 参数错误；2 partial；3 failed；4 complete 但需复核。
+- 下面各节是分步做法，排查问题或需要精细控制时用。
+
 ## 1. 探测
 
 ```bash
@@ -84,8 +109,11 @@ python $REPO/tools/qa_check.py 结果.clean.md --clauses --forbid "<已知错字
 # ③ 有两个版本时比数字（OCR vs fast、清洗前 vs 清洗后）
 python $REPO/tools/qa_check.py 结果_ocr.md --against 结果_fast.md
 # ④ 确认 fix 级命中无误后再自动修正
-python $REPO/tools/qa_check.py 结果.clean.md --fix -o 结果.fixed.md
+python $REPO/tools/qa_check.py 结果.clean.md --fix -o 结果.fixed.md   # 修改记录自动写到 结果.fixed.md.fixes.json
 ```
+
+- **自动修正**：只改形近字，不改数字、单位、标准号、否定词（词表里这类条目会被降为 review，终端会列出）。
+  不要用 `-o` 覆盖原稿（会被拒绝）；交付时把 `.fixes.json` 一并保留，作为改动凭证。
 
 - **禁用串**：只填旧 OCR 层里核实过的、旧层**特有**的错字；不要填原文本来就有的内容（如签署水印），否则全是假阳性。
 - **条文连续性**：每节 x.y.z 从 1 起连续；跳号、重号逐个对照原页（规范本身也可能删条，不要凭空补条）。
