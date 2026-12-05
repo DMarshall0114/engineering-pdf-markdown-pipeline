@@ -1,6 +1,30 @@
 # Changelog
 
-## Unreleased
+## Unreleased（合并后）
+
+- **pipeline `--ocr-engine local`**：刚 `mineru server start/restart` 时服务要加载模型，parse 报 "not ready"。
+  现在遇到这种情况每 15 秒重试、最多等 5 分钟，不再直接判失败；仍未就绪时提示"服务仍在启动，确认就绪后 resume"，
+  只有真正未运行时才提示 `mineru server start`。来自 Mac 实测：重启服务后立即解析失败。
+
+- **pipeline**：OpenDataLoader 退回文本层时，原因里写明当前 Python 路径或 JAVA_HOME；manifest 记录 `python_executable`、`java_home`。
+  来自 Mac 实测：doctor 与流水线用了不同的 Python，doctor 显示已安装、流水线却报未安装。
+
+- **evaluate `--suite`**：只评测 `STATUS` 第一行以"已核对"（或 verified）开头的样本，其余跳过并列在 `skipped`；
+  只有草稿的样本也跳过。`--include-unverified` 仅供调试，其结果被 `--baseline` 拒绝，防止把草稿误当金标准。
+  认可的写法：已核对、已人工核对、人工已核对、核对完成、已校核、verified；"待人工核对"不算。一个样本都没评到时退出码 1。
+  来自 Mac 实测：STATUS 写"已人工核对"，6 个样本全被跳过，评测却退出码 0。
+
+- **表格"一格两值"**：原表一格里上下两个值分别适用于不同对象时（如耐火极限"上：厂房和仓库；下：民用建筑"），
+  OpenDataLoader 把两值首尾相连（"不燃0.75不燃0.50""难燃0.50可燃"），数字都在、对应关系丢了。来自湖北指南表格样本。
+  - qa_check `--tables` 与 pipeline（总是检查）：找出能拆成 ≥2 个紧挨着的"值"的单元格，列入复核项 `table_merged_values`。
+  - evaluate：表格按行标题对齐逐格比较，`cell_diffs`（单元格不一致）与 `rows_missing`（行缺失）计入 critical。
+    注意：用旧版评测生成的基线没有这两项，升级后需重新生成基线。
+  - 单元格内的 `<br>` 视为分隔符"/"，不再被当作普通标签删掉（否则会把引擎已分开的上下两值误拼在一起）；
+    qa_check 的 HTML 表格解析支持跨行；两值之间已有分隔符（/、、；）的单元格不算"一格两值"。
+  - 实测 OpenDataLoader 的写法是"不燃 0.75 不燃 0.50<br><br>"：两值只隔一个空格，<br> 在格末。
+    格首格末的分隔符不再算数、连续分隔符合并，这类单元格能被正确标出。
+
+## v0.5.0（PR #4）
 
 主题：一条命令跑完、可续跑、结论明确；自动修正必须留下证据，且不得改动关键数据。
 

@@ -189,8 +189,14 @@ args = sys.argv[1:]
 log = Path(__file__).with_suffix(".calls")
 with open(log, "a", encoding="utf-8") as f:
     f.write(json.dumps(args, ensure_ascii=False) + "\n")
-if "SERVER_DOWN" in Path(__file__).read_text(encoding="utf-8").split("#FLAGS")[-1]:
-    print("错误: 本地 mineru 服务未运行。请先运行 'mineru server start'。")
+flags = Path(__file__).read_text(encoding="utf-8").split("#FLAGS")[-1]
+if "NOT_READY" in flags:
+    n = sum(1 for _ in open(log, encoding="utf-8"))
+    if n <= 2:  # 前两次调用时服务还在加载
+        print("错误: Local parse-server is not ready. Please wait or check server status.")
+        sys.exit(1)
+if "SERVER_DOWN" in flags:
+    print("错误: 本地 mineru 服务未运行。请先运行 'mineru server start'。 (not running)")
     sys.exit(1)
 out = Path(args[args.index("-o") + 1])
 pages = args[args.index("--pages") + 1]
@@ -230,7 +236,7 @@ def test_local_mineru_server_down_then_resume(samples, tmp_path, no_odl, monkeyp
     job = tmp_path / "j"
     assert run("run", samples["mixed"], "-o", job, "--ocr-engine", "local") == pl.EXIT_PARTIAL
     err = report(job)["segments"][1]["error"]
-    assert "mineru server start" in err
+    assert "先执行 mineru server start" in err
     _fake_mineru(tmp_path, monkeypatch)  # 服务起来了
     assert run("resume", job) == pl.EXIT_COMPLETE
 
@@ -267,3 +273,20 @@ def test_local_mineru_page_markers_normalized(samples, tmp_path, no_odl, monkeyp
 def test_normalize_page_markers_absolute_when_in_range():
     text, n = pl.normalize_page_markers("<!-- page 1 of 4 -->\na\n<!-- page 3 of 4 -->\nb", 1, 3)
     assert n == 2 and text == "<!-- page 1 -->\na\n<!-- page 3 -->\nb"
+
+
+def test_local_mineru_waits_while_server_is_loading(samples, tmp_path, no_odl, monkeypatch):
+    calls = _fake_mineru(tmp_path, monkeypatch, "NOT_READY")
+    monkeypatch.setattr(pl, "MINERU_READY_POLL", 0)
+    job = tmp_path / "j"
+    assert run("run", samples["mixed"], "-o", job, "--ocr-engine", "local") == pl.EXIT_COMPLETE
+    assert len(calls.read_text(encoding="utf-8").splitlines()) == 3  # 两次未就绪，第三次成功
+
+
+def test_local_mineru_not_ready_gives_up_with_clear_hint(samples, tmp_path, no_odl, monkeypatch):
+    _fake_mineru(tmp_path, monkeypatch, "NOT_READY")
+    monkeypatch.setattr(pl, "MINERU_READY_WAIT", 0)
+    job = tmp_path / "j"
+    assert run("run", samples["mixed"], "-o", job, "--ocr-engine", "local") == pl.EXIT_PARTIAL
+    err = report(job)["segments"][1]["error"]
+    assert "服务仍在启动" in err and "server start" not in err

@@ -108,7 +108,8 @@ def environment() -> dict:
     from doctor import _module_version, find_java
 
     return {"pdf_backends": available_backends(), "opendataloader_pdf": _module_version("opendataloader_pdf"),
-            "java_major": find_java()["major"], "python": sys.version.split()[0], "pipeline": __version__}
+            "java_major": find_java()["major"], "python": sys.version.split()[0],
+            "python_executable": sys.executable, "java_home": os.environ.get("JAVA_HOME"), "pipeline": __version__}
 
 
 # ------------------------------------------------------------------ 页段引擎
@@ -175,9 +176,9 @@ def extract_fast(job: Job, sid: str, seg: dict) -> dict:
     work.mkdir(parents=True, exist_ok=True)
     why = None
     if not env.get("opendataloader_pdf"):
-        why = "未安装 opendataloader-pdf"
+        why = f"未安装 opendataloader-pdf（当前 Python：{env.get('python_executable') or '?'}）"
     elif (env.get("java_major") or 0) < 11:
-        why = "Java 11+ 不可用"
+        why = f"Java 11+ 不可用（JAVA_HOME={env.get('java_home') or '未设置'}）"
     else:
         try:
             whole = seg["start"] == 1 and seg["end"] == job.plan["total_pages"]
@@ -221,6 +222,8 @@ def extract_cloud(job: Job, sid: str, seg: dict) -> dict:
     return res
 
 
+MINERU_READY_WAIT, MINERU_READY_POLL = 300, 15  # 服务未就绪时最多等 5 分钟，每 15 秒重试
+_MINERU_NOT_READY_RE = re.compile(r"not ready|未就绪|starting up", re.IGNORECASE)
 _MINERU_PAGE_RE = re.compile(r"<!--\s*page\s+(\d+)\s+of\s+\d+\s*-->", re.IGNORECASE)
 
 
@@ -265,11 +268,22 @@ def extract_local(job: Job, sid: str, seg: dict) -> dict:
                   "--tier", opts.get("mineru_tier") or "basic", "--format", "markdown",
                   "--wait", str(wait), "-o", str(out)]
     assert "--remote" not in argv
-    code, log = run_text(argv, timeout=wait + 120)
+    # 刚 start/restart 的服务要先加载模型，期间报 "not ready"：等一会儿再试，不算失败
+    deadline = time.monotonic() + int(opts.get("mineru_ready_wait", MINERU_READY_WAIT))
+    while True:
+        code, log = run_text(argv, timeout=wait + 120)
+        if code == 0 or not _MINERU_NOT_READY_RE.search(log) or time.monotonic() >= deadline:
+            break
+        time.sleep(MINERU_READY_POLL)
     (work / "mineru.log").write_text(" ".join(argv) + "\n\n" + log, encoding="utf-8")
     if code != 0 or not out.exists():
         tail = " ".join(log.strip().splitlines()[-3:])[:300]
-        hint = "；本地服务未运行时先执行 mineru server start" if "server" in log.lower() or "服务" in log else ""
+        if _MINERU_NOT_READY_RE.search(log):
+            hint = "；服务仍在启动（加载模型），用 mineru server status 确认就绪后 resume"
+        elif re.search(r"not running|未运行", log, re.IGNORECASE):
+            hint = "；本地服务未运行，先执行 mineru server start"
+        else:
+            hint = ""
         return {"status": FAILED, "error": f"mineru parse 退出码 {code}：{tail}{hint}"}
     text, marked = normalize_page_markers(out.read_text(encoding="utf-8"), seg["start"], seg["end"])
     return {"status": DONE, "engine_used": "mineru-local", "text": text, "page_markers": marked}
@@ -466,7 +480,15 @@ class Job:
     def stage_finish(self, log: Callable[[str], None]) -> dict:
         """合并 → 后处理 → 修正 → 质检 → frontmatter → report。代价小，每次 run/resume 都重做。"""
         from add_frontmatter import build_frontmatter
-        from qa_check import BUILTIN_RULES, apply_fixes_logged, check_clauses, load_dict, scan, scan_forbidden
+        from qa_check import (
+            BUILTIN_RULES,
+            apply_fixes_logged,
+            check_clauses,
+            check_table_cells,
+            load_dict,
+            scan,
+            scan_forbidden,
+        )
 
         opts = self.manifest["options"]
         segs = self.plan.get("pipeline_segments", [])
@@ -607,6 +629,13 @@ class Job:
             if cl["gaps"] or cl["duplicates"] or cl["out_of_order"]:
                 report["review_items"].append({"kind": "clause_breaks", "detail": f"条文跳号 {len(cl['gaps'])}、"
                                                f"重号 {len(cl['duplicates'])}、乱序 {len(cl['out_of_order'])}"})
+        merged_cells = check_table_cells(text)  # 表格总是检查：代价小，漏掉的后果大
+        if merged_cells:
+            qa["table_cells"] = merged_cells
+            sample = "、".join(f"L{h['line']}「{h['cell']}」" for h in merged_cells[:3])
+            report["review_items"].append({"kind": "table_merged_values", "lines": [h["line"] for h in merged_cells],
+                                           "detail": f"{len(merged_cells)} 个表格单元格疑似把上下两个值拼在一起"
+                                                     f"（如 {sample}），请对照原表确认各值的适用对象"})
         report["qa"] = qa
 
         # 内容台账：逐页核对原文字层是否进入结果

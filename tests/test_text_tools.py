@@ -9,6 +9,7 @@ from qa_check import (
     apply_fixes,
     apply_fixes_logged,
     check_clauses,
+    check_table_cells,
     compare_numbers,
     group_issues,
     load_dict,
@@ -291,3 +292,36 @@ def test_gaps_in_explanation_part_are_not_problems():
     main = "1.0.1 甲\n1.0.2 乙\n1.0.3 丙\n2.0.1 丁\n2.0.2 戊\n"
     r = check_clauses(main + "条文说明\n1.0.1 说明\n1.0.3 说明\n2.0.2 说明\n")
     assert r["gaps"] == [] and r["gaps_in_explanation"] == ["1.0.2", "2.0.1"]
+
+
+def test_table_cells_with_two_values_joined():
+    t = ("| 构件 | 一级 | 三级 | 四级 |\n|---|---|---|---|\n"
+         "| 承重墙 | 不燃3.00 | 不燃2.00 | 难燃0.50 |\n"
+         "| 楼板 | 不燃1.50 | 不燃0.75不燃0.50 | 难燃0.50可燃 |\n"
+         "| 屋顶 | 不燃1.50 | 难燃0.50 | 可燃 |\n"
+         "| 设备 | 型号YJV-0.6 | 不小于2.5m | 3.5m~4.0m |\n"
+         "<table><tr><td>间距</td><td>C30混凝土</td><td>不燃1.00不燃0.50</td></tr></table>\n")
+    hits = check_table_cells(t)
+    assert [(h["line"], h["cell"]) for h in hits] == [(4, "不燃0.75不燃0.50"), (4, "难燃0.50可燃"),
+                                                      (7, "不燃1.00不燃0.50")]
+    assert hits[1]["parts"] == ["难燃0.50", "可燃"]
+
+
+def test_table_cells_multiline_html_and_br_separator():
+    t = ("<table>\n<tr>\n<td>楼板</td>\n<td>不燃1.50</td>\n<td>不燃0.75不燃0.50</td>\n</tr>\n"
+         "<tr><td>疏散楼梯</td><td>不燃1.00</td><td>不燃0.75<br>不燃0.50</td></tr>\n</table>\n"
+         "| 梁 | 不燃1.00<br/>不燃0.50 |\n")
+    hits = check_table_cells(t)
+    assert [(h["line"], h["cell"]) for h in hits] == [(2, "不燃0.75不燃0.50")]  # <br> 分隔的两格不算
+
+
+def test_table_cells_real_opendataloader_row():
+    """实测 OpenDataLoader 输出：上下两值只隔一个空格，<br><br> 在格末。"""
+    t = ("|承重墙|不燃 3.00|不燃 2.50|不燃 2.00|难燃 0.50|\n"
+         "|楼板|不燃 1.50|不燃 1.00|不燃 0.75 不燃 0.50<br><br>|难燃 0.50 可燃<br><br>|\n"
+         "|屋顶承重构件|不燃 1.50|不燃 1.00|难燃 0.50|可燃|\n"
+         "|疏散楼梯|不燃 1.50|不燃 1.00|不燃 0.75 不燃 0.50<br><br>|可燃|\n"
+         "|梁|A<br>B|不燃 1.00<br>不燃 0.50|\n")
+    hits = check_table_cells(t)
+    assert [(h["line"], h["cell"]) for h in hits] == [(2, "不燃0.75不燃0.50"), (2, "难燃0.50可燃"),
+                                                      (4, "不燃0.75不燃0.50")]
