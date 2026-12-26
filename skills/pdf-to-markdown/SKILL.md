@@ -42,14 +42,12 @@ python $REPO/tools/pipeline.py run 文件.pdf -o 任务目录 --headings --claus
   读 `ledger.json` 里该页的 `missing_samples`（不要读整个 ledger）。`review.html` 是给人看的，Agent 不必打开。
 - `partial`：按 `reasons` 里的提示把扫描段交给 MinerU，结果存为 `任务目录/inbox/<段ID>.md`，再 `resume 任务目录`。
   不要自己编造缺失页段的内容，也不要把 `partial` 汇报成完成。
-- 文本页大图默认裁图插回结果（`--figures crop`）；白名单内可 `--figures cloud` 识别图中文字。
+- 文本页大图默认裁图插回结果（`--figures crop`）；本机有 MinerU 4.5 `mineru-kit` 时可 `--figures local` 离线识别（不经白名单）；白名单内可 `--figures cloud` 识别图中文字。
   图中文字是"区域识别，未经核对"，图纸的尺寸与对象关系不能据此认定，汇报时照实说。
 - 用户给了金标准时：`python $REPO/tools/evaluate.py 任务目录 --expected 金标准.md --strict`，
   汇报 `critical` 列表，不要只报召回率。
-- 本机有 MinerU 4.x 时：先 `mineru server start`，再 `--ocr-engine local`（或 `resume 任务目录 --ocr-engine local`）。
-  不要自己调用 `mineru parse --remote`：那会上传到官方远程服务，绕过白名单。
-  文件不在云白名单内时，先 `mineru config get parse_server.remote.url` 记下原值，再设为 `http://127.0.0.1:9` 并
-  `mineru server restart`，处理完恢复原值。不确定时先问用户。
+- 本机有 MinerU 4.5 时：`--ocr-engine local`（或 `resume 任务目录 --ocr-engine local`）优先走无状态 `mineru-kit parse --ocr-mode <auto|ocr> --format zip`，无需启动 Doclib 服务，也不加 `--remote`/`--remote-url`；仅在退回 Doclib `mineru parse` 时才需先 `mineru server start`（无强制 OCR 参数，含隐形 OCR 层的页会列入 `confirm_forced_ocr`）。
+  不要自己调用 `mineru parse --remote` 或 `mineru-kit parse --remote`：那会上传到官方远程服务，绕过白名单。
 - `--clauses` 只给规范类文档加；指南、问答类文档的条文号多是引用，跳号不是错误。
 - 云端处理：`--ocr-engine cloud`（或 `resume 任务目录 --ocr-engine cloud`），白名单规则同第 2 节。
 - 退出码：0 complete；1 参数错误；2 partial；3 failed；4 complete 但需复核。

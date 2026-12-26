@@ -213,6 +213,7 @@ def _fake_mineru(tmp_path, monkeypatch, flags=""):
 
     fake = tmp_path / "fake_mineru.py"
     fake.write_text(FAKE_MINERU + "# " + flags + "\n", encoding="utf-8")
+    monkeypatch.setattr(pl, "mineru_kit_cmd", lambda opts: None)
     monkeypatch.setattr(pl, "mineru_cmd", lambda opts: [sys.executable, str(fake)])
     return fake.with_suffix(".calls")
 
@@ -253,10 +254,11 @@ def test_local_mineru_on_ocr_layer_pages_asks_to_confirm(samples, tmp_path, no_o
 
 
 def test_local_mineru_missing_command(samples, tmp_path, no_odl, monkeypatch):
+    monkeypatch.setattr(pl, "mineru_kit_cmd", lambda opts: None)
     monkeypatch.setattr(pl, "mineru_cmd", lambda opts: None)
     job = tmp_path / "j"
     assert run("run", samples["scan"], "-o", job, "--ocr-engine", "local") == pl.EXIT_FAILED
-    assert "未找到 mineru 命令" in report(job)["segments"][0]["error"]
+    assert "未找到 mineru-kit 或 mineru 命令" in report(job)["segments"][0]["error"]
 
 
 def test_local_mineru_page_markers_normalized(samples, tmp_path, no_odl, monkeypatch):
@@ -290,3 +292,103 @@ def test_local_mineru_not_ready_gives_up_with_clear_hint(samples, tmp_path, no_o
     assert run("run", samples["mixed"], "-o", job, "--ocr-engine", "local") == pl.EXIT_PARTIAL
     err = report(job)["segments"][1]["error"]
     assert "服务仍在启动" in err and "server start" not in err
+
+
+FAKE_MINERU_KIT = r'''
+import json, os, sys, zipfile
+from pathlib import Path
+
+args = sys.argv[1:]
+log = Path(__file__).with_suffix(".calls")
+with open(log, "a", encoding="utf-8") as f:
+    f.write(json.dumps({"argv": args, "pagination": os.environ.get("MINERU_LONG_PAGE_PAGINATION")},
+                       ensure_ascii=False) + "\n")
+flags = Path(__file__).read_text(encoding="utf-8").split("#FLAGS")[-1]
+out = Path(args[args.index("-o") + 1])
+pages_arg = args[args.index("--pages") + 1]
+a, b = (int(x) for x in pages_arg.split("-"))
+out.parent.mkdir(parents=True, exist_ok=True)
+if "COPY_OLD" in flags:
+    from _pdfbackend import open_pdf
+    pdf_path = args[args.index("parse") + 1]
+    doc = open_pdf(pdf_path)
+    sc_pages = [{"page_idx": p - 1, "blocks": [{"type": "text", "content": doc.text(p - 1)}]} for p in range(a, b + 1)]
+    md = "\n\n".join(doc.text(p - 1) for p in range(a, b + 1))
+    doc.close()
+else:
+    sc_pages = [
+        {"page_idx": p - 1, "blocks": [
+            {"type": "text", "content": f"4.1.{p} 本地识别第{p}页，净距不应小于0.6m。"},
+            {"type": "image", "image_source": "images/fig1.webp"} if p == a else {"type": "text", "content": f"续{p}"},
+        ]}
+        for p in range(a, b + 1)
+    ]
+    md = "\n\n".join(f"4.1.{p} 本地识别第{p}页，净距不应小于0.6m。\n![](images/fig1.webp)"
+                     if p == a else f"4.1.{p} 本地识别第{p}页，净距不应小于0.6m。"
+                     for p in range(a, b + 1))
+mj_pages = [{"page_idx": p["page_idx"], "blocks": [{"type": b["type"], "index": i} for i, b in enumerate(p["blocks"])]}
+            for p in sc_pages]
+with zipfile.ZipFile(out, "w") as zf:
+    zf.writestr("markdown.md", md)
+    zf.writestr("structured_content.json", json.dumps({"pages": sc_pages}, ensure_ascii=False))
+    zf.writestr("middle_json.json", json.dumps({"pages": mj_pages}, ensure_ascii=False))
+    zf.writestr("images/fig1.webp", b"RIFF0000WEBP")
+#FLAGS
+'''
+
+
+def _fake_mineru_kit(tmp_path, monkeypatch, flags=""):
+    import sys
+
+    fake = tmp_path / "fake_mineru_kit.py"
+    fake.write_text(FAKE_MINERU_KIT + "# " + flags + "\n", encoding="utf-8")
+    monkeypatch.setattr(pl, "mineru_kit_cmd", lambda opts: [sys.executable, str(fake)])
+    return fake.with_suffix(".calls")
+
+
+def test_local_mineru_kit_zip_assets_and_blocks(samples, tmp_path, no_odl, monkeypatch):
+    calls = _fake_mineru_kit(tmp_path, monkeypatch)
+    job = tmp_path / "j"
+    assert run("run", samples["mixed"], "-o", job, "--ocr-engine", "local") == pl.EXIT_COMPLETE
+    rec = [json.loads(x) for x in calls.read_text(encoding="utf-8").splitlines()]
+    assert len(rec) == 1
+    a = rec[0]["argv"]
+    assert a[0] == "parse"
+    assert a[a.index("--pages") + 1] == "4-7"
+    assert a[a.index("--tier") + 1] == "basic"
+    assert a[a.index("--ocr-mode") + 1] == "auto"
+    assert a[a.index("--format") + 1] == "zip"
+    assert "--remote" not in a and "--remote-url" not in a
+    assert rec[0]["pagination"] is None
+    st = json.loads((job / "state.json").read_text(encoding="utf-8"))["segments"]["s02_p4-7"]
+    assert st["local_backend"] == "mineru-kit" and st["ocr_mode"] == "auto"
+    assert st["structured_content"].endswith("structured_content.json")
+    assert st["middle_json"].endswith("middle_json.json")
+    assert (job / "assets" / "mineru" / "s02_p4-7" / "fig1.webp").read_bytes() == b"RIFF0000WEBP"
+    result_md = (job / "result.md").read_text(encoding="utf-8")
+    assert "](assets/mineru/s02_p4-7/fig1.webp)" in result_md
+
+
+def test_local_mineru_kit_forces_ocr_and_guards_exact_match(samples, tmp_path, no_odl, monkeypatch):
+    calls = _fake_mineru_kit(tmp_path, monkeypatch)
+    job_ok = tmp_path / "j_ok"
+    assert run("run", samples["scan_ocr"], "-o", job_ok, "--ocr-engine", "local") == pl.EXIT_COMPLETE
+    rec = json.loads(calls.read_text(encoding="utf-8").splitlines()[-1])
+    assert rec["argv"][rec["argv"].index("--ocr-mode") + 1] == "ocr"
+    rep_ok = report(job_ok)
+    assert not any(i["kind"] == "confirm_forced_ocr" for i in rep_ok["review_items"])
+
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1] / "tools"))
+    _fake_mineru_kit(tmp_path, monkeypatch, "COPY_OLD")
+    job_bad = tmp_path / "j_bad"
+    assert run("run", samples["scan_ocr"], "-o", job_bad, "--ocr-engine", "local") == pl.EXIT_COMPLETE
+    rep_bad = report(job_bad)
+    assert any(i["kind"] == "confirm_forced_ocr" and "--ocr-mode ocr" in i["detail"] for i in rep_bad["review_items"])
+
+
+def test_local_mineru_kit_disables_foldout_pagination_for_drawings(samples, tmp_path, no_odl, monkeypatch):
+    calls = _fake_mineru_kit(tmp_path, monkeypatch)
+    job = tmp_path / "j"
+    assert run("run", samples["drawing"], "-o", job, "--ocr-engine", "local") == pl.EXIT_COMPLETE
+    rec = json.loads(calls.read_text(encoding="utf-8").splitlines()[-1])
+    assert rec["pagination"] == "off"

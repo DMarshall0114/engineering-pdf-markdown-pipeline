@@ -69,6 +69,23 @@ def _png_size(data: bytes) -> tuple[int, int]:
     return w, h
 
 
+def inverse_transform_bbox(bbox: list[float], matrix: list[list[float]]) -> list[float]:
+    """按 MinerU 4.5 `extensions.mineru_source_transforms` 的 3×3 逆矩阵把归一化框投回原页坐标。"""
+    x0, y0, x1, y1 = (float(v) for v in bbox[:4])
+    xs: list[float] = []
+    ys: list[float] = []
+    for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1)):
+        u = matrix[0][0] * x + matrix[0][1] * y + matrix[0][2]
+        v = matrix[1][0] * x + matrix[1][1] * y + matrix[1][2]
+        w = matrix[2][0] * x + matrix[2][1] * y + matrix[2][2]
+        if abs(w) < 1e-12:
+            return [round(val, 4) for val in (x0, y0, x1, y1)]
+        xs.append(u / w)
+        ys.append(v / w)
+    clamp = lambda val: round(max(0.0, min(1.0, val)), 4)  # noqa: E731
+    return [clamp(min(xs)), clamp(min(ys)), clamp(max(xs)), clamp(max(ys))]
+
+
 def render_pages(pdf: str, pages: list[int], assets: Path, backend: str | None) -> dict[int, dict]:
     """渲染指定页到 assets/，返回 {页码: {file, w_pt, h_pt}}；渲染不了的页跳过（报告照常生成）。"""
     out: dict[int, dict] = {}
@@ -181,7 +198,11 @@ def page_card(e: dict, img: dict | None, result_lines: list[str]) -> str:
         right.append(f'<p><b>原文字层有、结果中找不到：</b></p><ul class="miss">{items}</ul>')
     lost_blocks = [b for b in e.get("blocks", []) if b["status"] in ("lost", "incomplete")]
     if lost_blocks:
-        items = "".join(f"<li>{_e(b['type'])} {_e(b.get('preview') or b.get('img') or '')}</li>" for b in lost_blocks)
+        items = "".join(
+            f"<li>{_e('印章' if b.get('sub_type') == 'seal' else b['type'])}"
+            f" {_e(b.get('preview') or b.get('img') or '')}</li>"
+            for b in lost_blocks
+        )
         right.append(f'<p><b>引擎识别出、但未进入结果的块：</b></p><ul class="miss">{items}</ul>')
     if st == "not_converted":
         pass

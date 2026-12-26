@@ -32,6 +32,36 @@
 | `get_drawings()` 逐条计数 | 约 13 秒 | 精确，最慢 |
 | `read_contents()` 取内容流字节数 | 约 0.2 秒 | 与路径数 ρ=0.979，快约 20 倍 |
 
+### 1.3 Apple M4 金标准样本集实测：ODL Fast vs MinerU 4.5.4（2026-12）
+
+环境：Apple M4 / 16 GB RAM / Torch MPS（`mineru==4.5.4`、`docvortex==0.9.5`、`torch==2.16.0`）、`opendataloader-pdf==2.5.24`、OpenJDK `21.0.13`。
+模型磁盘占用：`MinerU-4.5_models_torch`（Basic）`408 MB`（Layout `144M` / MFR `165M` / Table `54M` / OCR `45M`）；`MinerU2.5-Pro-2605-1.2B-GGUF`（Standard/Advanced VLM）`1.2 GB`（`513M` + `689M`）。
+
+样本集：6 组已人工核对样本（各 5 页，共 30 页）。
+
+| 样本（类型） | 引擎 | 耗时 | 条文召回 | 编号缺 | 用词变 | 表格单元格召回 | 台账 / 说明 |
+|---|---|---:|---:|---:|---:|---:|---|
+| `gb55037_clauses`（扫描+OCR层） | 4.5 Basic | **12.76s** | 100.0% | 0 | 0 | — | `output 5/5`, 0 lost |
+| `gb55037_clauses`（扫描+OCR层） | 4.5 Standard | 59.41s | 100.0% | 0 | 0 | — | `output 5/5`, 0 lost |
+| `gb55037_explanation`（扫描+OCR层） | 4.5 Basic | **10.01s** | 100.0% | 0 | 0 | — | `output 5/5`, 0 lost |
+| `gb55037_explanation`（扫描+OCR层） | 4.5 Standard | 62.29s | 100.0% | 0 | 0 | — | `output 5/5`, 0 lost |
+| `gb55037_numeric_table`（扫描+表格） | 4.5 Basic | **23.59s** | 100.0% | 0 | 0 | 97.4% | `output 5/5`, 0 lost |
+| `gb55037_numeric_table`（扫描+表格） | 4.5 Standard | 70.67s | 100.0% | 0 | 0 | 97.4% | `output 5/5`, 0 lost（耗时长 3× 且 LaTeX 符号更繁杂） |
+| `hubei_illustrations`（电子版） | **ODL Fast** | **1.97s** | **100.0%** | 0 | **0** | — | 0 critical |
+| `hubei_illustrations`（电子版） | 4.5 Flash | 1.54s | 37.5% | 0 | 1 | — | 相邻条文被合并到同行 |
+| `hubei_illustrations`（电子版） | 4.5 Basic / Std | 7.44s / 7.89s | 100.0% | 0 | 0 | — | 慢 3.8–4.0× |
+| `hubei_qa_dense`（电子版） | **ODL Fast** | **1.51s** | **100.0%** | 0 | **0** | — | 0 critical |
+| `hubei_qa_dense`（电子版） | 4.5 Flash | 1.27s | 54.6% | 0 | 7 | — | 相邻条文被合并到同行 |
+| `hubei_qa_dense`（电子版） | 4.5 Basic / Std | 9.22s / 15.20s | 100.0% | 0 | 2* | — | 慢 6–10×；*部分差异源于原金标准保留了 ODL 硬换行断词 |
+| `hubei_tables`（电子版表格） | **ODL Fast** | **2.02s** | **100.0%** | 0 | **0** | 92.7% | 整行一致 `77.8%`；3 处「一格两值」 |
+| `hubei_tables`（电子版表格） | 4.5 Flash | 6.37s | 30.0% | 0 | 4 | 92.7% | 同样 3 处「一格两值」，整行一致 `55.6%` |
+| `hubei_tables`（电子版表格） | 4.5 Basic / Std | 6.07s / 10.73s | 100.0% | 0 | 2 | 92.7% | 同样 3 处「一格两值」，整行一致 `55.6%` |
+
+实测结论：
+- 电子版文本页坚定走 **ODL Fast**（快且整行一致率高）；不要用 **4.5 Flash** 跑中文工程规范条文（易把相邻条文合并到同行导致条文召回降至 30%–55%）。
+- 电子版复杂表格的「一格两值」问题，4.5 Flash / Basic / Standard 均未解决，仍需依靠 `qa_check` 的 `table_merged_values` 提示人工复核。
+- 清晰扫描规范本地默认 **`4.5 Basic`**：条文召回 100%、台账全过，且比 `Standard` 快 **3×–6×**；`Standard` 仅用于倾斜/拍照、盖章表格、密集公式或复核点名的难页。
+
 ---
 
 ## 2. 结论与工程指导

@@ -30,8 +30,9 @@ pipeline.py - 统一入口：探测 → 分段转换 → 合并 → 后处理 �
     mineru-ocr / -layout...   --ocr-engine manual（默认）：标记 awaiting_input，提示把外部工具
                               （MinerU 图形版/本地 CLI）的结果放进 inbox/；
                               --ocr-engine cloud：调用 mineru_cloud.py（白名单、强制 OCR 规则不变）
-                              --ocr-engine local：本机 MinerU 4.x（mineru parse --pages，走本地服务，
-                              不加 --remote；需先 mineru server start；无强制 OCR 选项，OCR 层页列入复核）
+                              --ocr-engine local：优先调用本机 MinerU 4.5 无状态 `mineru-kit parse`
+                              （支持 --ocr-mode ocr 强制识别与 --format zip 块级台账，绝不加 --remote）；
+                              找不到 mineru-kit 时退回 Doclib `mineru parse`（需先 mineru server start）
 
 结论：
     complete  所有页段都有结果，后处理与质检已执行
@@ -242,24 +243,178 @@ def normalize_page_markers(text: str, start: int, end: int) -> tuple[str, int]:
     return _MINERU_PAGE_RE.sub(lambda m: f"<!-- page {int(m.group(1)) + offset} -->", text), len(nums)
 
 
+def mineru_kit_cmd(opts: dict) -> list[str] | None:
+    """本地 MinerU 4.5 无状态命令行（`mineru-kit parse`）。
+
+    若显式传了 --mineru-cmd，仅在文件名含 mineru-kit / mineru_kit 时走 kit 路径，
+    其余情况交给 mineru_cmd() 兼容旧的 Doclib `mineru parse` 路径。
+    """
+    explicit = opts.get("mineru_cmd")
+    if explicit:
+        name = Path(explicit).name.lower()
+        return [explicit] if ("mineru-kit" in name or "mineru_kit" in name) else None
+    exe = shutil.which("mineru-kit")
+    return [exe] if exe else None
+
+
 def mineru_cmd(opts: dict) -> list[str] | None:
-    """本地 MinerU 4.x 命令行（`mineru parse`）。可用 --mineru-cmd 指定路径。"""
+    """本地 MinerU Doclib 命令行（`mineru parse`）。可用 --mineru-cmd 指定路径。"""
     exe = opts.get("mineru_cmd") or shutil.which("mineru")
     return [exe] if exe else None
 
 
-def extract_local(job: Job, sid: str, seg: dict) -> dict:
-    """本机 MinerU 4.x：mineru parse <pdf> --pages a-b，走本地服务。绝不加 --remote（那是官方远程解析服务）。
+def local_ocr_mode(job: Job, seg: dict) -> str:
+    """页段含隐形 OCR 层或乱码文本层时强制 OCR，避免沿用旧层错字。"""
+    if any(p["cls"] in ("scan_ocr_layer", "garbled") for p in job.pages_in(seg)):
+        return "ocr"
+    return "auto"
 
-    需要先 `mineru server start`。MinerU 4.x 的 parse 没有"强制 OCR"选项：含隐形 OCR 层的扫描页
-    会列入复核项，请确认结果是重新识别的，而不是沿用原文字层。
+
+def _ingest_mineru_zip(
+    job: Job,
+    sid: str,
+    seg: dict,
+    zip_path: Path,
+    extracted: Path,
+    *,
+    engine_used: str,
+    local_backend: str,
+    tier: str,
+    ocr_mode: str,
+    extra: dict[str, Any] | None = None,
+) -> dict:
+    """安全解压 MinerU 4.5 ZIP 结果包、复制图片素材并改写链接，登记 structured_content / middle_json。"""
+    import mineru_cloud
+
+    if extracted.exists():
+        shutil.rmtree(extracted)
+    mineru_cloud.safe_extract(zip_path.read_bytes(), extracted)
+    md_path = extracted / "markdown.md"
+    if not md_path.exists():
+        md_path = next(iter(sorted(extracted.rglob("*.md"))), None)
+    if md_path is None or not md_path.exists():
+        return {"status": FAILED, "error": f"{local_backend} 结果包中没有 Markdown"}
+    text = md_path.read_text(encoding="utf-8")
+    img_dir = extracted / "images"
+    if img_dir.is_dir():
+        img_files = [p for p in sorted(img_dir.rglob("*")) if p.is_file()]
+        if img_files:
+            asset_dir = job.dir / "assets" / "mineru" / sid
+            for src_img in img_files:
+                dst_img = asset_dir / src_img.relative_to(img_dir)
+                dst_img.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_img, dst_img)
+            prefix = f"assets/mineru/{sid}/"
+            text = text.replace("](images/", f"]({prefix}").replace('src="images/', f'src="{prefix}')
+    text, marked = normalize_page_markers(text, seg["start"], seg["end"])
+    res: dict[str, Any] = {
+        "status": DONE,
+        "engine_used": engine_used,
+        "local_backend": local_backend,
+        "tier": tier,
+        "ocr_mode": ocr_mode,
+        "text": text,
+        "page_markers": marked,
+    }
+    if extra:
+        res.update(extra)
+    sc = extracted / "structured_content.json"
+    if sc.exists():
+        res["structured_content"] = sc.relative_to(job.dir).as_posix()
+    mj = extracted / "middle_json.json"
+    if mj.exists():
+        res["middle_json"] = mj.relative_to(job.dir).as_posix()
+    return res
+
+
+def _extract_local_kit(job: Job, sid: str, seg: dict, cmd: list[str]) -> dict:
+    """本机 MinerU 4.5 无状态 `mineru-kit parse`：支持 --ocr-mode 与 --format zip，绝不联网。"""
+    from _compat import run_text
+
+    opts = job.manifest["options"]
+    work = job.dir / "raw" / sid
+    work.mkdir(parents=True, exist_ok=True)
+    out_zip = work / f"{sid}.zip"
+    extracted = work / "extracted"
+    tier = opts.get("mineru_tier") or "basic"
+    ocr_mode = local_ocr_mode(job, seg)
+    wait = int(opts.get("mineru_wait") or 3600)
+    argv = cmd + [
+        "parse", job.manifest["source"]["path"],
+        "--pages", f"{seg['start']}-{seg['end']}",
+        "--tier", tier,
+        "--ocr-mode", ocr_mode,
+        "--format", "zip",
+        "-o", str(out_zip),
+    ]
+    assert "--remote" not in argv and "--remote-url" not in argv
+    has_drawing = any(p["cls"] in ("drawing", "vector_only") for p in job.pages_in(seg))
+    child_env = {**os.environ, "MINERU_LONG_PAGE_PAGINATION": "off"} if has_drawing else None
+    code, log = run_text(argv, timeout=wait + 120, env=child_env)
+    (work / "mineru.log").write_text(" ".join(argv) + "\n\n" + log, encoding="utf-8")
+    if code != 0 or not out_zip.exists():
+        tail = " ".join(log.strip().splitlines()[-3:])[:300]
+        return {"status": FAILED, "error": f"mineru-kit parse 退出码 {code}：{tail}"}
+    return _ingest_mineru_zip(
+        job, sid, seg, out_zip, extracted,
+        engine_used="mineru-local", local_backend="mineru-kit", tier=tier, ocr_mode=ocr_mode,
+    )
+
+
+def extract_server(job: Job, sid: str, seg: dict) -> dict:
+    """自部署 MinerU 4.5 V1 Tasks API（本机或已授权团队内网 GPU 服务器）。"""
+    import mineru_v1
+    from _compat import load_config
+
+    opts = job.manifest["options"]
+    user_cfg = load_config(opts.get("config"))
+    cfg = {**mineru_v1.DEFAULTS, **(user_cfg.get("mineru_v1") or {})}
+    api_url = str(opts.get("mineru_server_url") or os.environ.get(mineru_v1.API_URL_ENV) or cfg["api_url"]).rstrip("/")
+    src = Path(job.manifest["source"]["path"])
+    ok, reason = mineru_v1.check_server_allowed(api_url, src, user_cfg)
+    if not ok:
+        return {"status": BLOCKED, "error": reason}
+    tier = opts.get("mineru_tier") or str(cfg.get("tier") or "basic")
+    ocr_mode = local_ocr_mode(job, seg)
+    api_key, _ = mineru_v1.resolve_api_key(cfg)
+    wait = float(opts.get("mineru_wait") or cfg["timeout"])
+    work = job.dir / "raw" / sid
+    work.mkdir(parents=True, exist_ok=True)
+    out_zip = work / f"{sid}.zip"
+    extracted = work / "extracted"
+    task_id, file_id, uploaded = mineru_v1.submit(
+        src, api_url=api_url, tier=tier, ocr_mode=ocr_mode,
+        page_range=f"{seg['start']}-{seg['end']}", api_key=api_key,
+    )
+    item = mineru_v1.poll(
+        task_id, file_id, api_url=api_url, api_key=api_key,
+        poll_interval=float(cfg["poll_interval"]), timeout=wait,
+    )
+    raw = mineru_v1.download_zip(str(item["result_url"]), api_url=api_url, api_key=api_key)
+    out_zip.write_bytes(raw)
+    parse_info = item.get("parse") or {}
+    return _ingest_mineru_zip(
+        job, sid, seg, out_zip, extracted,
+        engine_used="mineru-server", local_backend="v1-tasks",
+        tier=str(parse_info.get("tier") or tier), ocr_mode=ocr_mode,
+        extra={"task_id": task_id, "file_id": file_id, "uploaded": uploaded, "api_url": api_url},
+    )
+
+
+def extract_local(job: Job, sid: str, seg: dict) -> dict:
+    """本机 MinerU：优先走 4.5 无状态 `mineru-kit parse`，找不到时退回 Doclib `mineru parse`。
+
+    绝不加 --remote / --remote-url（那是远程解析服务）。
     """
     from _compat import run_text
 
     opts = job.manifest["options"]
+    kit = mineru_kit_cmd(opts)
+    if kit:
+        return _extract_local_kit(job, sid, seg, kit)
     cmd = mineru_cmd(opts)
     if not cmd:
-        return {"status": FAILED, "error": "未找到 mineru 命令（MinerU 4.x）；可用 --mineru-cmd 指定路径"}
+        return {"status": FAILED, "error": "未找到 mineru-kit 或 mineru 命令；可用 --mineru-cmd 指定路径"}
     work = job.dir / "raw" / sid
     work.mkdir(parents=True, exist_ok=True)
     out = work / f"{sid}.md"
@@ -300,6 +455,7 @@ def extract_manual(job: Job, sid: str, seg: dict) -> dict:
 
 ENGINES: dict[str, Callable[[Job, str, dict], dict]] = {"fast": extract_fast, "cloud": extract_cloud,
                                                         "local": extract_local,
+                                                        "server": extract_server,
                                                         "manual": extract_manual}
 
 
@@ -461,12 +617,12 @@ class Job:
                                           self.manifest["options"].get("backend")):
                 figs[f["id"]] = {**figs.get(f["id"], {}), **f}
             self.save_state()
-        if mode == "cloud":
+        if mode in ("cloud", "local"):
             pending = [f for f in figs.values() if f.get("crop") and f.get("status") not in ("recognized", "empty")]
             if pending:
+                arg = self.manifest["options"].get("config") if mode == "cloud" else self.manifest["options"]
                 try:
-                    res = figures.RECOGNIZERS["cloud"](self.dir, pending, self.manifest["source"]["path"],
-                                                       self.manifest["options"].get("config"))
+                    res = figures.RECOGNIZERS[mode](self.dir, pending, self.manifest["source"]["path"], arg)
                 except Exception as e:  # noqa: BLE001
                     res = {f["id"]: {"status": "failed", "error": f"{type(e).__name__}: {e}"} for f in pending}
                 for fid, r in res.items():
@@ -562,10 +718,13 @@ class Job:
                                                    "pages": sorted({f["page"] for f in unrec}), "detail": detail})
             if st.get("engine_used") in ("manual", "mineru-local") and any(
                     p["cls"] == "scan_ocr_layer" for p in self.pages_in(seg)):
-                who = "人工处理" if st["engine_used"] == "manual" else "本地 MinerU（无强制 OCR 选项）"
-                report["review_items"].append({"kind": "confirm_forced_ocr", "segment": seg["id"],
-                                               "detail": f"{who}的段含隐形 OCR 层扫描页，请抽查确认是重新识别的结果，"
-                                                         "不是沿用原文字层"})
+                if st.get("ocr_mode") != "ocr":
+                    who = "人工处理" if st["engine_used"] == "manual" else "本地 MinerU（无强制 OCR 选项）"
+                    report["review_items"].append({
+                        "kind": "confirm_forced_ocr",
+                        "segment": seg["id"],
+                        "detail": f"{who}的段含隐形 OCR 层扫描页，请抽查确认是重新识别的结果，不是沿用原文字层",
+                    })
             chk = st.get("checks") or {}
             if isinstance(chk.get("completeness_flagged_pages"), list) and chk["completeness_flagged_pages"]:
                 report["review_items"].append({"kind": "completeness", "segment": seg["id"],
@@ -653,6 +812,21 @@ class Job:
                     item["detail"] += (f"。与旧 OCR 层逐句完全一致 {exact:.0%}："
                                        + ("接近 100%，可能沿用了旧层，务必抽查" if exact >= 0.97 else
                                           "明显低于 100%，说明是重新识别的；仍需抽查准确性"))
+            if exact >= 0.97:
+                for seg in segs:
+                    st = states.get(seg["id"], {})
+                    if (st.get("status") == DONE and st.get("engine_used") in ("mineru-local", "mineru-server")
+                            and st.get("ocr_mode") == "ocr"
+                            and any(p["cls"] == "scan_ocr_layer" for p in self.pages_in(seg))
+                            and not any(it["kind"] == "confirm_forced_ocr" and it.get("segment") == seg["id"]
+                                        for it in report["review_items"])):
+                        report["review_items"].append({
+                            "kind": "confirm_forced_ocr",
+                            "segment": seg["id"],
+                            "ocr_layer_exact_match": exact,
+                            "detail": f"已传 --ocr-mode ocr，但与旧 OCR 层逐句完全一致 {exact:.0%}，"
+                                      "请抽查是否异常沿用旧层",
+                        })
         if ls.get("empty_in_result_pages"):
             report["review_items"].append({"kind": "pages_empty_in_result", "pages": ls["empty_in_result_pages"],
                                            "detail": "扫描页在结果中没有任何文字（可能漏识别，也可能是插图页）"})
@@ -740,11 +914,12 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("pdf")
     run.add_argument("-o", "--job-dir", help="任务目录（默认 ./<文件名>.job）")
     run.add_argument("--plan-only", action="store_true", help="只探测并写 plan.json")
-    run.add_argument("--ocr-engine", choices=["manual", "cloud", "local"], default="manual",
+    run.add_argument("--ocr-engine", choices=["manual", "cloud", "local", "server"], default="manual",
                      help="扫描/图纸页段的处理方式（默认 manual：等人工结果放入 inbox/）")
-    run.add_argument("--figures", choices=["crop", "cloud", "off"], default="crop",
-                     help="文本页大图：crop 裁图保留（默认）；cloud 再交云端识别图中文字；off 不处理")
-    run.add_argument("--mineru-cmd", help="本地 MinerU 4.x 的 mineru 命令路径（--ocr-engine local；默认在 PATH 中找）")
+    run.add_argument("--figures", choices=["crop", "local", "cloud", "off"], default="crop",
+                     help="文本页大图：crop 裁图保留（默认）；local 本地 MinerU 识别；cloud 云端识别；off 不处理")
+    run.add_argument("--mineru-cmd", help="本地 MinerU 命令路径（优先 mineru-kit；默认在 PATH 中找）")
+    run.add_argument("--mineru-server-url", help="自部署 MinerU 4.5 V1 Tasks 服务地址（--ocr-engine server）")
     run.add_argument("--mineru-tier", default="basic", choices=["flash", "basic", "standard", "advanced"],
                      help="本地 MinerU 解析档位（默认 basic）")
     run.add_argument("--mineru-wait", type=int, default=3600, help="本地 MinerU 每段最长等待秒数（默认 3600）")
@@ -762,9 +937,10 @@ def main(argv: list[str] | None = None) -> int:
 
     res = sub.add_parser("resume", help="继续未完成的任务（只处理未完成的页段，原文件变化时拒绝）")
     res.add_argument("job_dir")
-    res.add_argument("--ocr-engine", choices=["manual", "cloud", "local"], help="改用另一种方式处理剩余页段")
-    res.add_argument("--figures", choices=["crop", "cloud", "off"], help="改变大图处理方式")
+    res.add_argument("--ocr-engine", choices=["manual", "cloud", "local", "server"], help="改用另一种方式处理剩余页段")
+    res.add_argument("--figures", choices=["crop", "local", "cloud", "off"], help="改变大图处理方式")
     res.add_argument("--mineru-cmd", help="本地 MinerU 命令路径")
+    res.add_argument("--mineru-server-url", help="自部署 MinerU 4.5 V1 Tasks 服务地址")
     res.add_argument("--mineru-tier", choices=["flash", "basic", "standard", "advanced"], help="本地 MinerU 解析档位")
     res.add_argument("--mineru-wait", type=int, help="本地 MinerU 每段最长等待秒数")
     res.add_argument("--retry-blocked", action="store_true", help="重试被白名单拒绝的页段（配置改过之后）")
@@ -783,7 +959,7 @@ def main(argv: list[str] | None = None) -> int:
             pdf = Path(args.pdf)
             job_dir = Path(args.job_dir) if args.job_dir else Path(f"{pdf.stem}.job")
             options = {k: getattr(args, k) for k in ("plan_only", "ocr_engine", "figures", "config", "backend",
-                                                     "mineru_cmd", "mineru_tier", "mineru_wait",
+                                                     "mineru_cmd", "mineru_server_url", "mineru_tier", "mineru_wait",
                                                      "no_fallback",
                                                      "clean", "headings", "fix", "dict", "forbid", "clauses",
                                                      "no_frontmatter", "strict")}
@@ -814,7 +990,7 @@ def main(argv: list[str] | None = None) -> int:
             opts["ocr_engine"], changed = args.ocr_engine, True
         if args.figures and args.figures != opts.get("figures"):
             opts["figures"], changed = args.figures, True
-        for key in ("mineru_cmd", "mineru_tier", "mineru_wait"):
+        for key in ("mineru_cmd", "mineru_server_url", "mineru_tier", "mineru_wait"):
             if getattr(args, key) is not None and getattr(args, key) != opts.get(key):
                 opts[key], changed = getattr(args, key), True
         if args.strict is not None and args.strict != opts.get("strict"):

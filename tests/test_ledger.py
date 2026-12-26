@@ -177,3 +177,76 @@ def test_spot_check_prefers_pages_most_different_from_old_layer():
     pages[29]["layer_exact"], pages[41]["layer_exact"] = 0.41, 0.55
     picked = [p["page"] for p in review_html.pick_pages({"pages": pages})]
     assert len(picked) == 5 and {30, 42} <= set(picked)
+
+
+def test_mineru_v4_blocks_structured_content_and_seals(samples, tmp_path):
+    from _pdfbackend import open_pdf
+    from ledger import build_ledger, mineru_v4_blocks
+
+    hay = Haystack("车站应设置两条以上的疏散通道和出入口\n![](assets/mineru/s01/a1.webp)\n某某设计院专用章\n")
+    sc = {
+        "pages": [
+            {"page_idx": 0, "blocks": [
+                {"type": "header", "content": "GB 50157 页眉内容"},
+                {"type": "text", "content": "车站应设置两条以上的疏散通道和出入口"},
+                {"type": "table", "content": "| 设备型号 | 额定功率千瓦 |"},
+                {"type": "image", "image_source": "images/a1.webp"},
+                {"type": "image", "image_source": "images/seal1.webp", "content": "某某设计院专用章"},
+            ]},
+        ]
+    }
+    middle = {
+        "pages": [
+            {"page_idx": 0, "blocks": [
+                {"type": "header", "index": 0},
+                {"type": "text", "index": 1},
+                {"type": "table", "index": 2},
+                {"type": "image", "index": 3},
+                {"type": "image", "index": 4, "sub_type": "seal"},
+            ]}
+        ]
+    }
+    bp, pt, plines = mineru_v4_blocks(sc, hay, start_page=4, end_page=4, middle=middle)
+    assert 4 in bp and 4 in pt and plines[4] is not None
+    statuses = [b["status"] for b in bp[4]]
+    assert statuses == ["excluded", "output", "lost", "output", "output"]
+    assert bp[4][4]["sub_type"] == "seal" and "印章" in bp[4][4]["note"]
+    assert "页眉" not in pt[4]
+
+    # build_ledger 在没有 <!-- page N --> 标记时，回退用 structured_content.json 算结果行号与字数比
+    doc = open_pdf(samples["scan_ocr"])
+    layers = [doc.text(i) for i in range(doc.page_count)]
+    doc.close()
+    sc_dir = tmp_path / "raw" / "s01" / "extracted"
+    sc_dir.mkdir(parents=True)
+    sc_file = sc_dir / "structured_content.json"
+    sc_file.write_text(json.dumps({
+        "pages": [
+            {"page_idx": 0, "blocks": [{"type": "text", "content": layers[0]}]},
+            {"page_idx": 1, "blocks": [{"type": "text", "content": layers[1][: len(layers[1]) // 4]}]},
+            {"page_idx": 2, "blocks": []},
+        ]
+    }, ensure_ascii=False), encoding="utf-8")
+    plan = {"pages": [{"page": i + 1, "cls": "scan_ocr_layer"} for i in range(3)]}
+    segs = [{"id": "s01", "start": 1, "end": 3, "engine": "mineru-ocr"}]
+    states = {"s01": {"status": "done", "engine_used": "mineru-local",
+                      "structured_content": "raw/s01/extracted/structured_content.json"}}
+    result_text = layers[0] + "\n" + layers[1][: len(layers[1]) // 4]
+    led = build_ledger(plan=plan, segments=segs, states=states, result_text=result_text,
+                       page_text=lambda no: layers[no - 1], removed_lines=[], job_dir=tmp_path)
+    p1, p2, p3 = led["pages"]
+    assert p1["status"] == "output" and p1["result_lines"] and p1["cjk_ratio"] >= 0.8
+    assert p2["status"] == "lost" and p2["cjk_ratio"] < 0.4
+    assert p3.get("empty_in_result") is True
+
+
+def test_review_inverse_transform_bbox():
+    # 单位矩阵
+    ident = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+    assert review_html.inverse_transform_bbox([0.1, 0.2, 0.5, 0.8], ident) == [0.1, 0.2, 0.5, 0.8]
+    # 缩放 + 平移并裁剪到 [0, 1]
+    scale_shift = [[2, 0, 0.1], [0, 2, -0.5], [0, 0, 1]]
+    assert review_html.inverse_transform_bbox([0.1, 0.2, 0.6, 0.9], scale_shift) == [0.3, 0.0, 1.0, 1.0]
+    # 透视除法 w=2
+    persp = [[1, 0, 0], [0, 1, 0], [0, 0, 2]]
+    assert review_html.inverse_transform_bbox([0.2, 0.4, 0.6, 0.8], persp) == [0.1, 0.2, 0.3, 0.4]

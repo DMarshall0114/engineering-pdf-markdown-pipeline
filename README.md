@@ -69,14 +69,10 @@ python tools/pipeline.py status jobs/规范     # 只看结论
 - **退出码**：0 complete；1 参数/任务目录错误；2 partial；3 failed；4 complete 但需复核（`--strict`）。
 - **扫描/图纸页段**默认 `--ocr-engine manual`：报告会写明把哪几页交给 MinerU 处理、结果存到 `inbox/<段ID>.md`，再 `resume`；
   `--ocr-engine cloud` 调用 `mineru_cloud.py`，白名单与强制 OCR 规则不变，被拒绝的段不会反复重试。
-- `--ocr-engine local`：本机 MinerU 4.x（`mineru parse --pages a-b --tier basic`），走本地服务、**不加 `--remote`**，
-  需先 `mineru server start`。它没有强制 OCR 选项，含隐形 OCR 层的扫描页会列入复核项，请抽查确认是重新识别的结果。
-  处理不能外传的文件时，先把 MinerU 的远程地址指向不可达地址再重启服务，做完再恢复（实测远程不可达时本地解析照常完成）：
-  `mineru config set parse_server.remote.url http://127.0.0.1:9 && mineru server restart`；
-  恢复：`mineru config set parse_server.remote.url https://mineru.net/api && mineru server restart`。
+- `--ocr-engine local`：本机 MinerU 4.5 优先调用无状态 **`mineru-kit parse --pages a-b --tier basic --ocr-mode <auto|ocr> --format zip`**（绝不加 `--remote`/`--remote-url`），含隐形 OCR 层或乱码页自动强制 `--ocr-mode ocr`，结果包解压后接入 `structured_content.json` / `middle_json.json` 块级台账并保留 `.webp` 等切图；宽幅图纸段自动设 `MINERU_LONG_PAGE_PAGINATION=off` 防误拆折页。找不到 `mineru-kit` 时退回 Doclib `mineru parse`（需先 `mineru server start`）。
+- `--ocr-engine server`：连接自部署 MinerU 4.5 V1 Tasks 服务（`mineru-kit api-server` / `router`，可用 `--mineru-server-url` 指定），支持 `sha256sum` 缓存预检避免重复上传；回环地址及配置 `mineru_v1.allowed_servers` 中的内网 GPU 服务器直接放行，未登记外部地址默认拒绝。也可独立运行 `python tools/mineru_v1.py`。
 - `--clauses`（条文编号连续性）只适合规范类文档；指南、问答、报告里条文号多是引用，跳号是正常的，不要加。
-- **文本页大图**（`--figures`）：默认 `crop` 按外接框裁出原图，插在 `result.md` 对应页的位置；`cloud` 再把裁图交 MinerU
-  识别图中文字（标注"区域识别，未经核对"），只处理图的区域，不重识别整页。原文件不在白名单时裁图同样不上传。
+- **文本页大图**（`--figures`）：默认 `crop` 按外接框裁出原图，插在 `result.md` 对应页的位置；`local` 用本机 MinerU 4.5 `mineru-kit parse --ocr-mode ocr` 离线识别图中文字（不经云白名单）；`cloud` 再把裁图交 MinerU 云端识别图中文字（标注"区域识别，未经核对"），只处理图的区域，不重识别整页。原文件不在白名单时 `cloud` 裁图同样不上传。
 - 原文件变了，`resume` 会拒绝续跑。下面的单个脚本仍可独立使用。
 
 ### 用金标准验证效果
@@ -188,7 +184,8 @@ python tools/add_frontmatter.py out/规范.md --source 规范.pdf --classify-jso
 | [`tools/evaluate.py`](tools/evaluate.py) | 端到端金标准评测：数字单位、条文、编号、强制性用词、表格；样本集与基线比较 | — |
 | [`tools/doctor.py`](tools/doctor.py) | 环境自检：后端、引擎、Java、CLI、token、白名单 | 坑 19 |
 | [`tools/classify.py`](tools/classify.py) | 逐页探测与引擎路由，混排文档输出页段，文本页大图定位 | 坑 1、3、13~15、18、20、22 |
-| [`tools/mineru_cloud.py`](tools/mineru_cloud.py) | MinerU 云 API：白名单、强制 OCR、整本提交、结果质检 | 坑 12、16、17、23 |
+| [`tools/mineru_cloud.py`](tools/mineru_cloud.py) | MinerU 云 API（v4 SaaS）：白名单、强制 OCR、整本提交、结果质检 | 坑 12、16、17、23 |
+| [`tools/mineru_v1.py`](tools/mineru_v1.py) | MinerU 4.5 自部署 V1 Tasks 客户端（内网 GPU 服务、`sha256sum` 缓存预检） | 坑 12、16、17、24 |
 | [`tools/clean_transcript.py`](tools/clean_transcript.py) | 水印行、中文间空格、双栏硬换行、页眉页脚清洗 + 数字完整性校验 | 坑 4 |
 | [`tools/rebuild_headings.py`](tools/rebuild_headings.py) | 按条文编号重建 `##/###` 标题层级，修复列表扁平化 | 坑 5 |
 | [`tools/qa_check.py`](tools/qa_check.py) | 字节/汉字统计、形近字扫描与修正、数字比对、禁用串、条文编号连续性 | 坑 2、6、16、17 |
