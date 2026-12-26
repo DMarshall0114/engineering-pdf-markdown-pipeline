@@ -55,6 +55,10 @@ th { background: var(--card); }
 .page { position: relative; border-right: 1px solid var(--line); background: #fff; align-self: start; }
 .page img { display: block; width: 100%; height: auto; }
 .page .fig { position: absolute; border: 2px solid var(--bad); background: rgba(207,34,46,.08); }
+.page .blk-lost { position: absolute; border: 2px dashed var(--warn); background: rgba(154,103,0,.08);
+                  pointer-events: none; }
+.page .blk-seal { position: absolute; border: 2px solid #8250df; background: rgba(130,80,223,.10);
+                  pointer-events: none; }
 .side { padding: 8px 12px; min-width: 0; }
 pre { white-space: pre-wrap; word-break: break-all; background: var(--card); padding: 8px; margin: 4px 0;
       font: 12px/1.5 ui-monospace, Consolas, monospace; max-height: 600px; overflow: auto; }
@@ -86,10 +90,72 @@ def inverse_transform_bbox(bbox: list[float], matrix: list[list[float]]) -> list
     return [clamp(min(xs)), clamp(min(ys)), clamp(max(xs)), clamp(max(ys))]
 
 
+def _normalize_block_bbox(bbox: Any) -> list[float] | None:
+    """规范化块坐标到 [0, 1] 闭区间；支持 0-1 或 0-1000 坐标系，无效框返回 None。"""
+    if not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
+        return None
+    try:
+        if any(isinstance(v, bool) for v in bbox[:4]):
+            return None
+        vals = [float(v) for v in bbox[:4]]
+    except (TypeError, ValueError):
+        return None
+    if max(abs(v) for v in vals) > 1.5:
+        vals = [v / 1000.0 for v in vals]
+    vals = [max(0.0, min(1.0, v)) for v in vals]
+    if vals[2] <= vals[0] or vals[3] <= vals[1]:
+        return None
+    return vals
+
+
+def load_source_transforms(job_dir: Path) -> dict[int, list[list[float]]]:
+    """从 state.json 关联的 middle_json.json 读取 extensions.mineru_source_transforms（按 1-based 原页码映射）。"""
+    state_path = job_dir / "state.json"
+    if not state_path.exists():
+        return {}
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    out: dict[int, list[list[float]]] = {}
+    for st in (state.get("segments") or {}).values():
+        if not isinstance(st, dict) or st.get("status") != "done" or not st.get("middle_json"):
+            continue
+        mj_path = job_dir / str(st["middle_json"])
+        if not mj_path.exists():
+            continue
+        try:
+            mj = json.loads(mj_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        tr = ((mj.get("extensions") or {}).get("mineru_source_transforms")) or {}
+        if not isinstance(tr, dict):
+            continue
+        items: list[tuple[int, list[list[float]]]] = []
+        for k, mat in tr.items():
+            try:
+                pidx = int(k)
+            except (TypeError, ValueError):
+                continue
+            if (isinstance(mat, list) and len(mat) == 3
+                    and all(isinstance(row, list) and len(row) == 3 for row in mat)):
+                items.append((pidx, mat))
+        if not items:
+            continue
+        pages_span = st.get("pages") or []
+        start, end = (int(pages_span[0]), int(pages_span[1])) if len(pages_span) == 2 else (None, None)
+        raw_nums = [pidx + 1 for pidx, _ in items]
+        out_of_range = start is not None and end is not None and (min(raw_nums) < start or max(raw_nums) > end)
+        offset = start - 1 if out_of_range else 0
+        for pidx, mat in items:
+            out[pidx + 1 + offset] = mat
+    return out
+
+
 def render_pages(pdf: str, pages: list[int], assets: Path, backend: str | None) -> dict[int, dict]:
     """渲染指定页到 assets/，返回 {页码: {file, w_pt, h_pt}}；渲染不了的页跳过（报告照常生成）。"""
     out: dict[int, dict] = {}
-    if not pages:
+    if not pages or not str(pdf).lower().endswith(".pdf"):
         return out
     try:
         from _pdfbackend import open_pdf
@@ -165,7 +231,8 @@ def _excerpt(result_lines: list[str], span: list[int] | None) -> str:
     return f'<p class="muted">result.md 第 {a}-{b} 行</p><pre>{_e(body)}</pre>{more}'
 
 
-def page_card(e: dict, img: dict | None, result_lines: list[str]) -> str:
+def page_card(e: dict, img: dict | None, result_lines: list[str],
+              transforms: dict[int, list[list[float]]] | None = None) -> str:
     st = e["status"]
     cls = {"lost": "bad", "incomplete": "warn", "not_converted": "bad", "output": "ok"}.get(st, "muted")
     cov = f" · 覆盖率 {e['coverage']:.0%}" if e.get("coverage") is not None else ""
@@ -174,13 +241,38 @@ def page_card(e: dict, img: dict | None, result_lines: list[str]) -> str:
             + (SPOT_LABEL if e.get("spot_check") else ""))
     left = '<div class="page"><p class="muted" style="padding:8px">（未能渲染原页）</p></div>'
     if img:
-        boxes = "".join(
+        box_parts = [
             f'<div class="fig" title="未识别的大图" style="left:{f["bbox"][0] / img["w_pt"]:.2%};'
             f'top:{f["bbox"][1] / img["h_pt"]:.2%};width:{(f["bbox"][2] - f["bbox"][0]) / img["w_pt"]:.2%};'
             f'height:{(f["bbox"][3] - f["bbox"][1]) / img["h_pt"]:.2%}"></div>'
-            for f in e.get("figures", []))
+            for f in e.get("figures", [])
+        ]
+        mat = transforms.get(e["page"]) if transforms else None
+        for b in e.get("blocks", []):
+            is_seal = b.get("sub_type") == "seal"
+            is_lost = b.get("status") in ("lost", "incomplete")
+            if not (is_seal or is_lost):
+                continue
+            nb = _normalize_block_bbox(b.get("bbox"))
+            if nb is None:
+                continue
+            if mat is not None:
+                nb = inverse_transform_bbox(nb, mat)
+            if nb[2] <= nb[0] or nb[3] <= nb[1]:
+                continue
+            bcls = "blk-seal" if is_seal else "blk-lost"
+            if is_seal and is_lost:
+                label = "印章（缺失）"
+            elif is_seal:
+                label = "印章"
+            else:
+                label = f"未进入结果：{b.get('type', 'block')}"
+            box_parts.append(
+                f'<div class="{bcls}" title="{_e(label)}" style="left:{nb[0]:.2%};top:{nb[1]:.2%};'
+                f'width:{nb[2] - nb[0]:.2%};height:{nb[3] - nb[1]:.2%}"></div>'
+            )
         left = (f'<div class="page"><img src="{_e(img["file"])}" alt="第 {e["page"]} 页原页" loading="lazy">'
-                f"{boxes}</div>")
+                f"{''.join(box_parts)}</div>")
     right = []
     if e.get("reason"):
         right.append(f"<p>{_e(e['reason'])}</p>")
@@ -286,7 +378,8 @@ def write_review(job_dir: Path, report: dict, ledger: dict, pdf: str, backend: s
     result_lines = result.read_text(encoding="utf-8").split("\n") if result.exists() else []
     picked = pick_pages(ledger, limit)
     imgs = render_pages(pdf, [e["page"] for e in picked], job_dir / "assets", backend)
-    cards = [(e["page"], page_card(e, imgs.get(e["page"]), result_lines)) for e in picked]
+    transforms = load_source_transforms(job_dir)
+    cards = [(e["page"], page_card(e, imgs.get(e["page"]), result_lines, transforms)) for e in picked]
     out = job_dir / "review.html"
     out.write_text(build_html(report, ledger, cards, report.get("source", {}).get("file", job_dir.name)),
                    encoding="utf-8")

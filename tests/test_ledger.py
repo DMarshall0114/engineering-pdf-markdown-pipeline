@@ -250,3 +250,66 @@ def test_review_inverse_transform_bbox():
     # 透视除法 w=2
     persp = [[1, 0, 0], [0, 1, 0], [0, 0, 2]]
     assert review_html.inverse_transform_bbox([0.2, 0.4, 0.6, 0.8], persp) == [0.1, 0.2, 0.3, 0.4]
+
+
+def test_review_overlays_lost_blocks_and_seals_with_inverse_transform(samples, tmp_path):
+    job = tmp_path / "job"
+    mj_dir = job / "raw" / "s01" / "extracted"
+    mj_dir.mkdir(parents=True)
+    # 缩放 0.5 + 平移 (0.2, 0.1)
+    mj = {
+        "extensions": {
+            "mineru_source_transforms": {
+                "0": [[0.5, 0.0, 0.2], [0.0, 0.5, 0.1], [0.0, 0.0, 1.0]]
+            }
+        }
+    }
+    (mj_dir / "middle_json.json").write_text(json.dumps(mj), encoding="utf-8")
+    state = {
+        "segments": {
+            "s01": {
+                "status": "done",
+                "pages": [1, 1],
+                "middle_json": "raw/s01/extracted/middle_json.json",
+            }
+        }
+    }
+    (job / "state.json").write_text(json.dumps(state), encoding="utf-8")
+    (job / "result.md").write_text("测试结果正文\n", encoding="utf-8")
+    ledger = {
+        "pages": [
+            {
+                "page": 1,
+                "cls": "scan",
+                "segment": "s01",
+                "engine_used": "mineru-local",
+                "status": "unverified",
+                "result_lines": [1, 1],
+                "blocks": [
+                    {"type": "text", "status": "lost", "bbox": [200, 200, 600, 600], "preview": "丢失段落"},
+                    {"type": "image", "sub_type": "seal", "status": "output", "bbox": [0.1, 0.1, 0.3, 0.3]},
+                ],
+            }
+        ],
+        "summary": {
+            "pages": 1,
+            "by_status": {"unverified": 1},
+            "lost_pages": [],
+            "incomplete_pages": [],
+            "not_converted_pages": [],
+            "unverified_pages": [1],
+            "figures_not_recognized": 0,
+            "blocks_lost": 1,
+        },
+        "limits": "test",
+    }
+    rep = {"status": "complete", "review_required": True, "source": {"file": "spec.pdf", "sha256": "abc"}}
+    out = review_html.write_review(job, rep, ledger, samples["spec"], limit=5)
+    html_text = out.read_text(encoding="utf-8")
+    assert 'class="blk-lost"' in html_text
+    assert "left:30.00%;top:20.00%;width:20.00%;height:20.00%" in html_text
+    assert 'class="blk-seal"' in html_text
+    assert "left:25.00%;top:15.00%;width:10.00%;height:10.00%" in html_text
+    assert 'title="印章"' in html_text
+    # 非 PDF 输入不渲染原页
+    assert review_html.render_pages("sample.html", [1], tmp_path / "assets_html", None) == {}
