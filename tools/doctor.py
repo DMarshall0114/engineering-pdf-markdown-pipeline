@@ -226,7 +226,7 @@ def advice(r: dict[str, Any]) -> list[str]:
     for d in r["cloud_allowed_dirs"]:
         if not d["exists"]:
             tips.append(f"白名单目录不存在：{d['dir']}")
-    if sys.platform.startswith("win") and r["utf8_mode"]:
+    if sys.platform.startswith("win") and r.get("utf8_mode"):
         tips.append("当前处于 UTF-8 模式（PYTHONUTF8=1）：调用 Windows 原生命令时注意其输出仍是 GBK（坑 19）")
     return tips
 

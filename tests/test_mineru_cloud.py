@@ -302,7 +302,10 @@ def test_doctor_strict_exit_code(monkeypatch, tmp_path):
     assert doctor.main(["--strict", "--json"]) == 1
 
 
-def test_doctor_advice_mineru_version():
+def test_doctor_advice_mineru_version(monkeypatch):
+    import doctor
+
+    monkeypatch.setattr(doctor.sys, "platform", "win32")
     base = {
         "pdf_backends": {"pymupdf": "1.24"},
         "opendataloader_pdf": None,
