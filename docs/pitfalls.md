@@ -136,3 +136,10 @@
 - **对策**：按目录白名单决定能否上传。`tools/mineru_cloud.py` 只上传配置 `cloud_allowed_dirs` 里的文件（规范库、公开出版物等），未配置白名单时一律拒绝；白名单外的文件必须由人显式加 `--allow-outside-whitelist`。
 - **白名单目录里也会夹着内部文件**：实测"常用规范"目录下就有一个"企业标准"子目录，放的是院内发文，每页带经办人姓名和工号水印。目录级白名单会把它们一起放行。用排除名单挡住：`cloud_denied_patterns`（如 `"*企业标准*"`）或 `cloud_denied_dirs`，排除优先于白名单，且没有参数可以绕过。配置白名单前先列出各目录的一级子目录逐个过目。也要清楚：Agent 读过的任何内容本身就会发给它背后的模型服务，白名单管住的只是"不再额外交给第三方 OCR 服务"。
 - **token 存放**：放在系统钥匙串（macOS Keychain、Windows 凭据管理器、Linux Secret Service，经 `keyring` 库统一读取）或环境变量里，不写进配置文件、脚本、日志和聊天记录；曾在聊天里明文出现过的 token 立即作废重建。
+
+### 坑 24：MinerU 4.5 本地集成与迁移要点
+- **强制 OCR 走 `mineru-kit parse`，不要用 `mineru parse`**：Doclib 客户端 `mineru parse` 没有强制 OCR 参数，而无状态 `mineru-kit parse` 原生支持 `--ocr-mode ocr` 和 `--format zip`（产出 `markdown.md`、`structured_content.json`、`middle_json.json`、`images/`），且不传 `--remote`/`--remote-url` 绝不联网。
+- **`mineru[full]` 不再包含 WebUI**：4.5 起 `mineru[full]` 只扩展推理引擎，需要 WebUI 必须改用 `mineru[all]` 或 `mineru[webui]`。
+- **宽幅施工图防误切折页**：4.5 默认启用宽幅图折页自动分页（≥3 个折面按 `axis="x"` 拆分）。工程图纸页段需传环境变量 `MINERU_LONG_PAGE_PAGINATION=off` 防止图框分栏被误拆。
+- **纠偏坐标逆变换**：4.5 OCR 默认自动旋转、倾斜与透视矫正，块 `bbox` 为矫正页归一化坐标。在原页上叠加标框时，须先读取 `middle_json.json` 的 `extensions.mineru_source_transforms[str(page_idx)]` 做 3×3 矩阵逆变换（`review_html.inverse_transform_bbox`）。
+- **4.5.4 有损 WebP 对细线的影响**：4.5.0 起切图改为 `.webp`，4.5.4 改为有损 WebP（`quality=90, method=0`），扫描件切图大幅提速且体积显著缩小，但可能轻微改变细线与色彩边缘像素。需要无损原图核对时，保留 `figures.py` 自裁的 2× PNG。

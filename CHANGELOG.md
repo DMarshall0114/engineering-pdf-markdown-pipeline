@@ -2,6 +2,20 @@
 
 ## Unreleased（合并后）
 
+- **MinerU 4.5 本地集成与适配**：
+  - `pipeline.py --ocr-engine local` 优先调用无状态 `mineru-kit parse --pages a-b --tier <tier> --ocr-mode <auto|ocr> --format zip`（绝不传 `--remote`/`--remote-url`）；含 `scan_ocr_layer` / `garbled` 页自动强制 `--ocr-mode ocr`，宽幅图纸段注入 `MINERU_LONG_PAGE_PAGINATION=off` 防误拆折页；结果包 `.webp` 等图片复制到 `assets/mineru/<段ID>/` 并改写链接；找不到 `mineru-kit` 时退回 Doclib `mineru parse`。
+  - `pipeline.py` 与 `figures.py` 新增 `--figures local`：离线调用本地 `mineru-kit parse --ocr-mode ocr` 识别文本页大图，不经云端白名单。
+  - `ledger.py` 新增 `mineru_v4_blocks()`，解析 `structured_content.json` 与 `middle_json.json`（含 `sub_type="seal"` 印章块与页眉/页脚/页码排除），无逐页标记时回退按块恢复 `result_lines` 与 `cjk_ratio`。
+  - `review_html.py` 新增 `inverse_transform_bbox()`（对应 4.5 `extensions.mineru_source_transforms`），丢失块显示支持印章标记。
+  - `doctor.py` 新增 `mineru-kit` 探测、版本与只读 `hardware info --json` 检查，并对 `<4.5.0` 提示升级及 `mineru[full]` / `mineru[all]` 差异。
+  - `_compat.py` 的 `run_text()` 支持透传 `env`。
+  - 同步更新 `README.md`、`SKILL.md`、`docs/pitfalls.md`（新增坑 24）及单元测试。
+- **V1 Tasks 内网客户端与评测归一化**：
+  - 新增 `tools/mineru_v1.py`（仅标准库），对接自部署 `mineru-kit api-server` / `router` 的 `/v1/tasks` 协议，支持 `sha256sum` 缓存预检、回环与 `mineru_v1.allowed_servers` 白名单放行、ZIP 安全解压及 `run_summary.json`。
+  - `pipeline.py` 新增 `--ocr-engine server` 与 `--mineru-server-url`，抽取 `_ingest_mineru_zip()` 与 `mineru-kit` 共用。
+  - `evaluate.py` 新增单行行内 LaTeX 单位/数值归一化、全角 `～`→`~`、孤立页码行忽略，以及表格纯破折号占位（`-`/`—`/`–`/`−`）与空单元格等价（汉字 `"一"` 仍判差异）。
+  - `config.example.json` 增加 `mineru_v1` 示例；`docs/benchmark.md` 与 `docs/routing-rules.md` 补充 Apple M4 金标准 6 组 30 页实测数据与分档结论。
+
 - **pipeline `--ocr-engine local`**：刚 `mineru server start/restart` 时服务要加载模型，parse 报 "not ready"。
   现在遇到这种情况每 15 秒重试、最多等 5 分钟，不再直接判失败；仍未就绪时提示"服务仍在启动，确认就绪后 resume"，
   只有真正未运行时才提示 `mineru server start`。来自 Mac 实测：重启服务后立即解析失败。

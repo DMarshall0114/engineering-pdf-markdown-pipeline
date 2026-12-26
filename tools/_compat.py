@@ -76,14 +76,14 @@ def console_encoding() -> str:
     return locale.getpreferredencoding(False) or "utf-8"
 
 
-def run_text(cmd: list[str], timeout: float = 30) -> tuple[int, str]:
+def run_text(cmd: list[str], timeout: float = 30, env: dict[str, str] | None = None) -> tuple[int, str]:
     """运行外部命令，返回 (退出码, stdout+stderr 文本)。
 
     不用 text=True：它按 Python 的首选编码解码，UTF-8 模式下解 GBK 字节会抛异常，
     而且异常发生在读取线程里，主流程照常往下走，很容易被误判成"没装"。
     """
     try:
-        p = subprocess.run(cmd, capture_output=True, timeout=timeout, check=False)
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout, check=False, env=env)
     except (OSError, subprocess.TimeoutExpired) as e:
         return -1, str(e)
     raw = (p.stdout or b"") + (p.stderr or b"")

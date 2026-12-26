@@ -190,3 +190,24 @@ def test_br_in_cell_kept_as_separator():
 def test_trailing_br_is_not_a_difference():
     rows = ev.table_rows("|楼板|不燃 0.75 不燃 0.50<br><br>|\n|梁|不燃1.00<br><br>不燃0.50|\n")
     assert rows == [("楼板", "不燃0.75不燃0.50"), ("梁", "不燃1.00/不燃0.50")]
+
+
+def test_prepare_normalizes_inline_latex_and_standalone_page_numbers():
+    ref = "25\n\n6.4.3 埋深大于10m，面积不大于200m²，表头(m²)，1层~2层。\n\n26\n"
+    got = "6.4.3 埋深大于 $10 \\, m$，面积不大于 $2 0 0 \\mathrm{m}^{2}$，表头$\\mathrm{(m^{2})}$，1层～2层。\n"
+    r = ev.evaluate(got, ref)
+    assert r["critical_count"] == 0
+    assert r["numbers"]["recall"] == 1.0
+    # 带单位或非孤立数字不得被误删
+    assert ev.quantities(ev.prepare("共 25 座\n3.1.1 条文\n")) == {("", "25", "座"): 1}
+    # 复杂 LaTeX 命令原样保留
+    assert "\\frac{1}{2}" in ev.prepare("系数 $\\frac{1}{2}$")
+
+
+def test_table_dash_placeholder_equals_empty_but_not_hanzi_yi():
+    ref = "| 项 | 三级 | 四级 |\n|---|---|---|\n| 3层 | 1.00 |  |\n| 4层 | 1.25 |  |\n"
+    got_dash = "| 项 | 三级 | 四级 |\n|---|---|---|\n| 3层 | 1.00 | — |\n| 4层 | 1.25 | - |\n"
+    assert ev.evaluate(got_dash, ref)["critical_count"] == 0
+    got_yi = "| 项 | 三级 | 四级 |\n|---|---|---|\n| 3层 | 1.00 | 一 |\n| 4层 | 1.25 |  |\n"
+    r_yi = ev.evaluate(got_yi, ref)
+    assert r_yi["critical_count"] == 1 and "3层[第3列]：（空） → 一" in r_yi["critical"][0]

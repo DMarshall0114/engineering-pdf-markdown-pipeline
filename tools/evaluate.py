@@ -49,14 +49,75 @@ from _compat import ensure_utf8_stdio
 _FM_RE = re.compile(r"\A---\n.*?\n---\n?", re.DOTALL)
 _COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _PIPELINE_MARK_RE = re.compile(r"^> ⚠ .*尚未转换.*$", re.MULTILINE)
-_FULLWIDTH = str.maketrans("０１２３４５６７８９．％＋－", "0123456789.%+-")
+_FULLWIDTH = str.maketrans("０１２３４５６７８９．％＋－～", "0123456789.%+-~")
+_INLINE_LATEX_RE = re.compile(r"(?<!\$)\$(?!\$)([^$\n]+?)(?<!\$)\$(?!\$)")
+_LATEX_WRAP_RE = re.compile(r"\\(?:mathrm|text|operatorname|mathbf)\s*\{([^{}]*)\}")
+_LATEX_SYMBOLS = (
+    (r"\^\s*\{\s*\\circ\s*\}|\^\s*\\circ|\\degree", "°"),
+    (r"\\times\b", "×"),
+    (r"\\pm\b", "±"),
+    (r"\\leq?\b", "≤"),
+    (r"\\geq?\b", "≥"),
+    (r"\\neq\b", "≠"),
+    (r"\\approx\b", "≈"),
+)
+_LATEX_SPACE_RE = re.compile(r"\\[,;! ]|\\q?quad\b")
+_LATEX_UNIT_POWERS = (
+    (re.compile(r"\bkm\s*\^\s*\{?\s*2\s*\}?"), "km²"),
+    (re.compile(r"\bcm\s*\^\s*\{?\s*2\s*\}?"), "cm²"),
+    (re.compile(r"\bmm\s*\^\s*\{?\s*2\s*\}?"), "mm²"),
+    (re.compile(r"\bm\s*\^\s*\{?\s*3\s*\}?"), "m³"),
+    (re.compile(r"\bm\s*\^\s*\{?\s*2\s*\}?"), "m²"),
+)
+_STANDALONE_PAGE_RE = re.compile(r"^\s*\d{1,4}\s*$")
+
+
+def _normalize_inline_latex(text: str) -> str:
+    """将简单的单行行内 LaTeX 单位/数值（如 `$10 \\, m$`、`$200\\mathrm{m}^2$`）规范为纯文本。"""
+
+    def repl(m: re.Match[str]) -> str:
+        inner = m.group(1)
+        for pat, rep in _LATEX_SYMBOLS:
+            inner = re.sub(pat, rep, inner)
+        inner = _LATEX_SPACE_RE.sub("", inner)
+        for _ in range(3):
+            nxt = _LATEX_WRAP_RE.sub(r"\1", inner)
+            for rx, rep in _LATEX_UNIT_POWERS:
+                nxt = rx.sub(rep, nxt)
+            if nxt == inner:
+                break
+            inner = nxt
+        if "\\" in inner:
+            return m.group(0)
+        inner = inner.replace("{", "").replace("}", "")
+        inner = re.sub(r"(?<=\d)\s+(?=\d)", "", inner)
+        return re.sub(r"\s+", "", inner)
+
+    return _INLINE_LATEX_RE.sub(repl, text)
+
+
+def _strip_page_numbers(text: str) -> str:
+    """去掉独立成段（前后为空行或文件首尾）的 1–4 位孤立页码行。"""
+    lines = text.split("\n")
+    kept = []
+    n = len(lines)
+    for i, line in enumerate(lines):
+        if _STANDALONE_PAGE_RE.match(line):
+            prev_blank = i == 0 or not lines[i - 1].strip()
+            next_blank = i == n - 1 or not lines[i + 1].strip()
+            if prev_blank and next_blank:
+                continue
+        kept.append(line)
+    return "\n".join(kept)
 
 
 def prepare(text: str) -> str:
-    """去掉 frontmatter、HTML 注释（页码/来源标记）、pipeline 的缺失提示，统一全角数字。"""
+    """去掉 frontmatter、HTML 注释（页码/来源标记）、pipeline 的缺失提示，统一全角/行内 LaTeX/孤立页码。"""
     text = _FM_RE.sub("", text.replace("\r\n", "\n"), count=1)
     text = _PIPELINE_MARK_RE.sub("", _COMMENT_RE.sub("", text))
-    return text.translate(_FULLWIDTH)
+    text = text.translate(_FULLWIDTH)
+    text = _normalize_inline_latex(text)
+    return _strip_page_numbers(text)
 
 
 # ------------------------------------------------------------------ 标准号、图号、型号
@@ -204,7 +265,8 @@ _BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
 def _cell(s: str) -> str:
     """规范化单元格：单元格内换行 <br> 当作分隔符"/"（一格上下两个值），其余标记与空白去掉。"""
     s = re.sub(r"\s+|\*\*|<[^>]+>", "", _BR_RE.sub("/", s))
-    return re.sub(r"/{2,}", "/", s).strip("/")  # 格末多余的 <br>、连续换行不算差异
+    s = re.sub(r"/{2,}", "/", s).strip("/")  # 格末多余的 <br>、连续换行不算差异
+    return "" if re.fullmatch(r"[-—–−]+", s) else s
 
 
 def table_rows(text: str) -> list[tuple[str, ...]]:

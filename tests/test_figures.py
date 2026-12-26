@@ -118,3 +118,39 @@ def test_images_to_pdf_one_page_per_crop(samples, tmp_path):
         assert doc.page_count == 4
     finally:
         doc.close()
+
+
+def test_local_recognition_works_outside_whitelist_and_not_redone(samples, tmp_path, monkeypatch):
+    import sys
+
+    _no_odl(monkeypatch)
+    fake = tmp_path / "fake_mineru_kit.py"
+    calls = tmp_path / "kit.calls"
+    fake.write_text(f'''
+import json, sys, zipfile
+from pathlib import Path
+args = sys.argv[1:]
+with open({str(calls)!r}, "a", encoding="utf-8") as f:
+    f.write(json.dumps(args, ensure_ascii=False) + "\\n")
+out = Path(args[args.index("-o") + 1])
+out.parent.mkdir(parents=True, exist_ok=True)
+pages = [{{"page_idx": i, "blocks": [{{"type": "text", "content": f"本地图中标注：间距{{i + 1}}.5m"}}]}}
+         for i in range(4)]
+pages[3]["blocks"] = [{{"type": "header", "content": "页眉忽略"}}]
+with zipfile.ZipFile(out, "w") as zf:
+    zf.writestr("structured_content.json", json.dumps({{"pages": pages}}, ensure_ascii=False))
+''', encoding="utf-8")
+    monkeypatch.setattr(pl, "mineru_kit_cmd", lambda opts: [sys.executable, str(fake)])
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"cloud_allowed_dirs": [str(tmp_path / "不存在的公开目录")]}), encoding="utf-8")
+    job = tmp_path / "j"
+    assert pl.main(["run", samples["slides"], "-o", str(job), "--figures", "local", "--config", str(cfg)]) == 0
+    text = (job / "result.md").read_text(encoding="utf-8")
+    assert "> **图中文字（区域识别，未经核对）：**\n> 本地图中标注：间距1.5m" in text
+    assert "页眉忽略" not in text
+    led = _ledger(job)
+    assert led["summary"]["figures_recognized"] == 3 and led["summary"]["figures_not_recognized"] == 1
+    argv = json.loads(calls.read_text(encoding="utf-8").splitlines()[0])
+    assert argv[argv.index("--ocr-mode") + 1] == "ocr" and "--remote" not in argv
+    assert pl.main(["resume", str(job)]) == pl.EXIT_COMPLETE
+    assert len(calls.read_text(encoding="utf-8").splitlines()) == 1

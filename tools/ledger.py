@@ -193,6 +193,134 @@ def mineru_blocks(content_list: list[dict], hay: Haystack) -> dict[int, list[dic
     return by_page
 
 
+def _v4_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts = []
+        for item in value:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                parts.append(str(item.get("content") or item.get("text") or ""))
+        return "".join(parts)
+    return ""
+
+
+def _v4_annotations(items: Any) -> str:
+    if isinstance(items, str):
+        return items
+    if isinstance(items, list):
+        parts = []
+        for item in items:
+            if isinstance(item, dict):
+                parts.append(_v4_text(item.get("content")))
+            else:
+                parts.append(_v4_text(item))
+        return " ".join(p for p in parts if p)
+    return ""
+
+
+def mineru_v4_blocks(
+    structured: dict,
+    hay: Haystack,
+    *,
+    start_page: int = 1,
+    end_page: int | None = None,
+    middle: dict | None = None,
+) -> tuple[dict[int, list[dict]], dict[int, str], dict[int, list[int] | None]]:
+    """MinerU 4.5 structured_content.json → (by_page, page_texts, page_lines)。
+
+    page_idx 若不在 [start_page, end_page] 内则按相对页码换算（start_page - 1 偏移）；
+    传入 middle_json.json 时补充 sub_type（如 seal 印章）。
+    """
+    pages = [p for p in (structured.get("pages") or []) if isinstance(p, dict) and "page_idx" in p]
+    if not pages:
+        return {}, {}, {}
+    raw_nums = [int(p["page_idx"]) + 1 for p in pages]
+    offset = 0
+    if end_page is not None and (min(raw_nums) < start_page or max(raw_nums) > end_page):
+        offset = start_page - 1
+
+    sub_types: dict[tuple[int, int], str] = {}
+    if isinstance(middle, dict):
+        for mp in middle.get("pages") or []:
+            if not isinstance(mp, dict) or "page_idx" not in mp:
+                continue
+            pidx = int(mp["page_idx"])
+            for pos, mb in enumerate(mp.get("blocks") or []):
+                if isinstance(mb, dict) and mb.get("sub_type"):
+                    sub_types[(pidx, pos)] = str(mb["sub_type"])
+
+    by_page: dict[int, list[dict]] = {}
+    page_texts: dict[int, str] = {}
+    page_lines: dict[int, list[int] | None] = {}
+    for p in pages:
+        pidx = int(p["page_idx"])
+        page_no = pidx + 1 + offset
+        text_parts: list[str] = []
+        hit_lines: list[int] = []
+        entries: list[dict] = []
+        for pos, b in enumerate(p.get("blocks") or []):
+            if not isinstance(b, dict):
+                continue
+            kind = str(b.get("type") or "text")
+            sub_type = b.get("sub_type") or sub_types.get((pidx, pos))
+            entry: dict[str, Any] = {"type": kind, "bbox": b.get("bbox")}
+            if sub_type:
+                entry["sub_type"] = str(sub_type)
+            if kind in ("header", "footer", "page_number"):
+                entry["status"] = "excluded"
+                entry["reason"] = "页眉/页脚/页码"
+                entries.append(entry)
+                continue
+            body = _v4_text(b.get("content"))
+            captions = _v4_annotations(b.get("captions"))
+            footnotes = _v4_annotations(b.get("footnotes"))
+            combined = "\n".join(x for x in (body, captions, footnotes) if x.strip())
+            if combined.strip():
+                text_parts.append(combined)
+            pieces = [pc for pc, _ in chunks(combined)]
+            img_src = b.get("image_source")
+            if kind == "image" and img_src:
+                name = Path(str(img_src)).name
+                entry["img"] = name
+                if sub_type == "seal":
+                    entry["note"] = "印章（单独输出）"
+                elif not combined.strip():
+                    entry["note"] = "图片已引用，图中文字未识别"
+                if sub_type == "seal" and pieces:
+                    hits = 0
+                    for pc in pieces:
+                        pos_hit = hay.text.find(pc)
+                        if pos_hit >= 0:
+                            hits += 1
+                            hit_lines.append(hay.line(pos_hit))
+                    entry["status"] = _status(hits / len(pieces))
+                    entry["preview"] = normalize(body or combined)[:30]
+                else:
+                    entry["status"] = "output" if name in hay.raw else "lost"
+            elif pieces:
+                hits = 0
+                for pc in pieces:
+                    pos_hit = hay.text.find(pc)
+                    if pos_hit >= 0:
+                        hits += 1
+                        hit_lines.append(hay.line(pos_hit))
+                entry["status"] = _status(hits / len(pieces))
+                entry["preview"] = normalize(body or combined)[:30]
+                if sub_type == "seal":
+                    entry["note"] = "印章（单独输出）"
+            else:
+                entry["status"] = "excluded"
+                entry["reason"] = "块内无可核对的文字"
+            entries.append(entry)
+        by_page[page_no] = entries
+        page_texts[page_no] = "\n".join(text_parts)
+        page_lines[page_no] = _span(hit_lines)
+    return by_page, page_texts, page_lines
+
+
 def build_ledger(*, plan: dict, segments: list[dict], states: dict[str, dict], result_text: str,
                  page_text: Callable[[int], str], removed_lines: list[str], job_dir: Path,
                  figures: dict[str, dict] | None = None) -> dict[str, Any]:
@@ -205,12 +333,31 @@ def build_ledger(*, plan: dict, segments: list[dict], states: dict[str, dict], r
             seg_of[p] = seg
 
     blocks_by_page: dict[int, list[dict]] = {}
+    v4_page_texts: dict[int, str] = {}
+    v4_page_lines: dict[int, list[int] | None] = {}
     for seg in segments:
         st = states.get(seg["id"], {})
-        if st.get("status") == "done" and st.get("content_list"):
+        if st.get("status") != "done":
+            continue
+        if st.get("content_list"):
             cl = job_dir / st["content_list"]
             if cl.exists():
                 blocks_by_page.update(mineru_blocks(json.loads(cl.read_text(encoding="utf-8")), hay))
+        if st.get("structured_content"):
+            sc_path = job_dir / st["structured_content"]
+            if sc_path.exists():
+                sc_data = json.loads(sc_path.read_text(encoding="utf-8"))
+                mj_data = None
+                if st.get("middle_json"):
+                    mj_path = job_dir / st["middle_json"]
+                    if mj_path.exists():
+                        mj_data = json.loads(mj_path.read_text(encoding="utf-8"))
+                bp, pt, plines = mineru_v4_blocks(
+                    sc_data, hay, start_page=seg["start"], end_page=seg["end"], middle=mj_data
+                )
+                blocks_by_page.update(bp)
+                v4_page_texts.update(pt)
+                v4_page_lines.update(plines)
 
     layers: dict[int, str] = {}
 
@@ -249,10 +396,19 @@ def build_ledger(*, plan: dict, segments: list[dict], states: dict[str, dict], r
                                "vector_only": "无文字层"}.get(cls, "无可比对的文字层")
             sec = sections.get(no)
             if sec:  # 结果带逐页标记（如本地 MinerU）：至少能定位，OCR 层页还能比字数
-                entry["result_lines"] = [sec[0], sec[1]]
-                got = cjk_count(sec[2])
+                page_span: list[int] | None = [sec[0], sec[1]]
+                page_body: str | None = sec[2]
+            elif no in v4_page_texts:
+                page_span = v4_page_lines.get(no)
+                page_body = v4_page_texts[no]
+            else:
+                page_span, page_body = None, None
+            if page_body is not None:
+                if page_span:
+                    entry["result_lines"] = page_span
+                got = cjk_count(page_body)
                 entry["result_cjk"] = got
-                if not normalize(sec[2]):
+                if not normalize(page_body):
                     entry["empty_in_result"] = True
                     entry["reason"] += "；结果中本页没有文字"
                 elif cls == "scan_ocr_layer":
@@ -260,7 +416,7 @@ def build_ledger(*, plan: dict, segments: list[dict], states: dict[str, dict], r
                     entry["layer_cjk"] = ref
                     pieces = [pc for pc, _ in chunks(layer_of(no))]
                     if pieces:  # 与旧 OCR 层逐句完全一致的比例：明显低于 100% 说明是重新识别的
-                        sec_norm = normalize(sec[2])
+                        sec_norm = normalize(page_body)
                         entry["layer_exact"] = round(sum(pc in sec_norm for pc in pieces) / len(pieces), 3)
                         layer_pieces[0] += len(pieces)
                         layer_pieces[1] += sum(pc in sec_norm for pc in pieces)

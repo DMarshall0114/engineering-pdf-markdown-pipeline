@@ -41,8 +41,9 @@ Homebrew 安装的 `openjdk@21` 是 keg-only、不会自动注册，调用 opend
 | `cloud_allowed_dirs` | 允许上传云 API 的目录（公开规范、出版物）。**未配置时一律拒绝上传** |
 | `cloud_denied_dirs` | 排除的目录，**优先于白名单**，任何参数都不能绕过 |
 | `cloud_denied_patterns` | 排除的通配符，逐层匹配路径中的目录名和文件名，如 `"*企业标准*"`、`"*内部*"`。公开资料目录里常夹着内部文件，按名称挡住比逐个列目录可靠 |
-| `output_dir` | `mineru_cloud.py` 的默认输出目录 |
-| `mineru.*` | 云 API 地址、模型、语言、单文件页数上限、轮询间隔、超时、钥匙串条目名 |
+| `output_dir` | `mineru_cloud.py` / `mineru_v1.py` 的默认输出目录 |
+| `mineru.*` | 公网云 API 地址、模型、语言、单文件页数上限、轮询间隔、超时、钥匙串条目名 |
+| `mineru_v1.*` | 自部署 MinerU 4.5 V1 Tasks 服务地址（`api_url`）、已授权内网服务器列表（`allowed_servers`）、默认档位、轮询与钥匙串条目名 |
 
 ## 3. MinerU token 存放
 

@@ -24,5 +24,14 @@
     "timeout": 1800,
     "keyring_service": "mineru-api",
     "keyring_user": "token"
+  },
+  "mineru_v1": {
+    "api_url": "http://127.0.0.1:8000",
+    "allowed_servers": [],
+    "tier": "basic",
+    "poll_interval": 3,
+    "timeout": 1800,
+    "keyring_service": "mineru-v1",
+    "keyring_user": "api_key"
   }
 }

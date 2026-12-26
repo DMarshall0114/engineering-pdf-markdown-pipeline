@@ -300,3 +300,23 @@ def test_doctor_strict_exit_code(monkeypatch, tmp_path):
     monkeypatch.setenv("PDF_PIPELINE_CONFIG", str(cfg))
     assert doctor.main(["--json"]) == 0
     assert doctor.main(["--strict", "--json"]) == 1
+
+
+def test_doctor_advice_mineru_version():
+    base = {
+        "pdf_backends": {"pymupdf": "1.24"},
+        "opendataloader_pdf": None,
+        "java": {"major": None},
+        "commands": {"mineru": "/usr/local/bin/mineru", "mineru-kit": "/usr/local/bin/mineru-kit"},
+        "mineru_token": {"found": False},
+        "cloud_allowed_dirs": [],
+        "cloud_denied_dirs": [],
+        "cloud_denied_patterns": [],
+    }
+    old_tips = "\n".join(advice({**base, "mineru_local": {"version": "4.0.4"}}))
+    assert "4.5" in old_tips and "mineru[all]" in old_tips
+    new_tips = "\n".join(advice({**base, "mineru_local": {"version": "4.5.4"}}))
+    assert "低于 4.5.0" not in new_tips
+    no_kit = "\n".join(advice({**base, "commands": {"mineru": "/usr/local/bin/mineru"},
+                               "mineru_local": {"version": "4.5.4"}}))
+    assert "mineru-kit" in no_kit

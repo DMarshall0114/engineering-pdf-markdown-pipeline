@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -137,7 +138,101 @@ def recognize_cloud(job_dir: Path, figs: list[dict], source: str, config: str | 
     return out
 
 
-RECOGNIZERS: dict[str, Callable[[Path, list[dict], str, str | None], dict[str, dict]]] = {"cloud": recognize_cloud}
+def _extract_content_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list):
+        parts = []
+        for item in value:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                parts.append(str(item.get("content") or item.get("text") or ""))
+        return "".join(parts).strip()
+    return ""
+
+
+def _texts_from_structured(sc: dict) -> dict[int, list[str]]:
+    """从 MinerU 4.5 structured_content.json / middle_json.json 提取每页（0-based）非页眉页脚文本。"""
+    texts: dict[int, list[str]] = {}
+    for page in sc.get("pages") or []:
+        if not isinstance(page, dict) or "page_idx" not in page:
+            continue
+        idx = int(page["page_idx"])
+        for b in page.get("blocks") or []:
+            if not isinstance(b, dict) or b.get("type") in ("header", "footer", "page_number"):
+                continue
+            pieces = [_extract_content_text(b.get("content"))]
+            for key in ("captions", "footnotes"):
+                items = b.get(key)
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, dict):
+                            pieces.append(_extract_content_text(item.get("content")))
+                        elif isinstance(item, str):
+                            pieces.append(item.strip())
+            line = "\n".join(p for p in pieces if p).strip()
+            if line:
+                texts.setdefault(idx, []).append(line)
+    return texts
+
+
+def recognize_local(job_dir: Path, figs: list[dict], source: str, options: dict | None = None) -> dict[str, dict]:
+    """本地 MinerU 4.5（mineru-kit parse）识别裁图，不经云端白名单、绝不联网。"""
+    import mineru_cloud
+    import pipeline
+    from _compat import run_text
+
+    ready = [f for f in figs if f.get("crop")]
+    if not ready:
+        return {}
+    opts = options or {}
+    cmd = pipeline.mineru_kit_cmd(opts)
+    if not cmd:
+        return {f["id"]: {"status": "failed", "error": "未找到 mineru-kit 命令，无法本地识别大图"} for f in ready}
+    work = job_dir / "raw" / "figures_local"
+    work.mkdir(parents=True, exist_ok=True)
+    pdf = images_to_pdf([job_dir / f["crop"] for f in ready], work / "figures.pdf")
+    out_zip = work / "figures.zip"
+    extracted = work / "extracted"
+    tier = opts.get("mineru_tier") or "basic"
+    wait = int(opts.get("mineru_wait") or 3600)
+    argv = cmd + ["parse", str(pdf), "--tier", tier, "--ocr-mode", "ocr", "--format", "zip", "-o", str(out_zip)]
+    assert "--remote" not in argv and "--remote-url" not in argv
+    code, log = run_text(argv, timeout=wait + 120)
+    (work / "mineru.log").write_text(" ".join(argv) + "\n\n" + log, encoding="utf-8")
+    if code != 0 or not out_zip.exists():
+        tail = " ".join(log.strip().splitlines()[-3:])[:300]
+        return {f["id"]: {"status": "failed", "error": f"mineru-kit parse 退出码 {code}：{tail}"} for f in ready}
+    if extracted.exists():
+        shutil.rmtree(extracted)
+    mineru_cloud.safe_extract(out_zip.read_bytes(), extracted)
+    texts: dict[int, list[str]] = {}
+    sc_path = extracted / "structured_content.json"
+    mj_path = extracted / "middle_json.json"
+    if sc_path.exists():
+        texts = _texts_from_structured(json.loads(sc_path.read_text(encoding="utf-8")))
+    elif mj_path.exists():
+        texts = _texts_from_structured(json.loads(mj_path.read_text(encoding="utf-8")))
+    elif len(ready) == 1:
+        md_path = extracted / "markdown.md"
+        if not md_path.exists():
+            md_path = next(iter(sorted(extracted.rglob("*.md"))), None)
+        if md_path and md_path.exists():
+            lines = [ln.strip() for ln in md_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if lines:
+                texts = {0: lines}
+    out = {}
+    for i, f in enumerate(ready):
+        lines = texts.get(i, [])
+        out[f["id"]] = {"status": "recognized", "text": "\n".join(lines)} if lines else {"status": "empty"}
+    return out
+
+
+RECOGNIZERS: dict[str, Callable[[Path, list[dict], str, Any], dict[str, dict]]] = {
+    "cloud": recognize_cloud,
+    "local": recognize_local,
+}
 
 
 def figure_block(f: dict) -> str:
