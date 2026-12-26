@@ -392,3 +392,146 @@ def test_local_mineru_kit_disables_foldout_pagination_for_drawings(samples, tmp_
     assert run("run", samples["drawing"], "-o", job, "--ocr-engine", "local") == pl.EXIT_COMPLETE
     rec = json.loads(calls.read_text(encoding="utf-8").splitlines()[-1])
     assert rec["pagination"] == "off"
+
+
+FAKE_MINERU_KIT_NATIVE = r'''
+import json, sys, zipfile
+from pathlib import Path
+
+args = sys.argv[1:]
+log = Path(__file__).with_suffix(".calls")
+with open(log, "a", encoding="utf-8") as f:
+    f.write(json.dumps(args, ensure_ascii=False) + "\n")
+assert "--pages" not in args, f"unexpected --pages in {args}"
+assert "--remote" not in args and "--remote-url" not in args
+out = Path(args[args.index("-o") + 1])
+out.parent.mkdir(parents=True, exist_ok=True)
+sc = {"pages": [{"page_idx": 0, "blocks": [{"type": "text", "content": "原生文档正文标题与条款。"}]}]}
+mj = {"pages": [{"page_idx": 0, "blocks": [{"type": "text", "index": 0}]}]}
+with zipfile.ZipFile(out, "w") as zf:
+    zf.writestr("markdown.md", "# 原生文档标题\n\n原生文档正文标题与条款。\n")
+    zf.writestr("structured_content.json", json.dumps(sc, ensure_ascii=False))
+    zf.writestr("middle_json.json", json.dumps(mj, ensure_ascii=False))
+'''
+
+
+def test_native_doc_routes_to_docvortex_flash_without_pages(tmp_path, no_odl, monkeypatch):
+    import sys
+
+    import _pdfbackend
+
+    fake = tmp_path / "fake_kit_native.py"
+    fake.write_text(FAKE_MINERU_KIT_NATIVE, encoding="utf-8")
+    monkeypatch.setattr(pl, "mineru_kit_cmd", lambda opts: [sys.executable, str(fake)])
+
+    def fail_open_pdf(*a, **kw):
+        raise AssertionError("native document must not call open_pdf")
+
+    monkeypatch.setattr(_pdfbackend, "open_pdf", fail_open_pdf)
+
+    for ext, content in ((".html", "<h1>测试</h1>"), (".docx", "fake-docx")):
+        src = tmp_path / f"sample{ext}"
+        src.write_text(content, encoding="utf-8")
+        job = tmp_path / f"job_{ext.lstrip('.')}"
+        assert run("run", src, "-o", job, "--ocr-engine", "local") == pl.EXIT_COMPLETE
+        plan = json.loads((job / "plan.json").read_text(encoding="utf-8"))
+        assert plan["document_type"] == "native_document"
+        assert plan["recommended_engine"] == pl.NATIVE_FLASH
+        assert plan["backend"] == "docvortex"
+        st = json.loads((job / "state.json").read_text(encoding="utf-8"))["segments"]["s01_doc"]
+        assert st["engine_used"] == pl.NATIVE_FLASH and st["tier"] == "flash" and st["ocr_mode"] == "txt"
+        assert "原生文档正文标题与条款" in (job / "result.md").read_text(encoding="utf-8")
+
+    invocations = [json.loads(x) for x in fake.with_suffix(".calls").read_text(encoding="utf-8").splitlines()]
+    assert len(invocations) == 2
+    for argv in invocations:
+        assert argv[0] == "parse"
+        assert "--pages" not in argv
+        assert argv[argv.index("--tier") + 1] == "flash"
+        assert argv[argv.index("--format") + 1] == "zip"
+
+
+def test_mineru_tier_auto_selects_standard_for_drawings_and_basic_for_scans(samples, tmp_path, no_odl, monkeypatch):
+    calls = _fake_mineru_kit(tmp_path, monkeypatch)
+    job_scan = tmp_path / "j_scan"
+    assert run("run", samples["scan"], "-o", job_scan, "--ocr-engine", "local", "--mineru-tier", "auto") \
+        == pl.EXIT_COMPLETE
+    rec_scan = json.loads(calls.read_text(encoding="utf-8").splitlines()[-1])
+    assert rec_scan["argv"][rec_scan["argv"].index("--tier") + 1] == "basic"
+
+    job_draw = tmp_path / "j_draw"
+    assert run("run", samples["drawing"], "-o", job_draw, "--ocr-engine", "local", "--mineru-tier", "auto") \
+        == pl.EXIT_COMPLETE
+    rec_draw = json.loads(calls.read_text(encoding="utf-8").splitlines()[-1])
+    assert rec_draw["argv"][rec_draw["argv"].index("--tier") + 1] == "standard"
+
+
+FAKE_MINERU_KIT_ESCALATE = r'''
+import json, sys, zipfile
+from pathlib import Path
+
+args = sys.argv[1:]
+log = Path(__file__).with_suffix(".calls")
+with open(log, "a", encoding="utf-8") as f:
+    f.write(json.dumps(args, ensure_ascii=False) + "\n")
+tier = args[args.index("--tier") + 1]
+pages_arg = args[args.index("--pages") + 1]
+a, b = (int(x) for x in pages_arg.split("-"))
+out = Path(args[args.index("-o") + 1])
+out.parent.mkdir(parents=True, exist_ok=True)
+if tier == "basic":
+    sc_pages = [{"page_idx": p - 1, "blocks": [
+        {"type": "text", "content": "首轮丢失的内容应该被升档重试补回。" if p == a else f"第{p}页正常。"}
+    ]} for p in range(a, b + 1)]
+    md = "\n\n".join("" if p == a else f"第{p}页正常。" for p in range(a, b + 1))
+else:
+    sc_pages = [{"page_idx": p - 1, "blocks": [
+        {"type": "text", "content": f"升档{tier}第{p}页完整内容。"}
+    ]} for p in range(a, b + 1)]
+    md = "\n\n".join(f"升档{tier}第{p}页完整内容。" for p in range(a, b + 1))
+mj_pages = [{"page_idx": p["page_idx"], "blocks": [{"type": "text", "index": 0}]} for p in sc_pages]
+with zipfile.ZipFile(out, "w") as zf:
+    zf.writestr("markdown.md", md)
+    zf.writestr("structured_content.json", json.dumps({"pages": sc_pages}, ensure_ascii=False))
+    zf.writestr("middle_json.json", json.dumps({"pages": mj_pages}, ensure_ascii=False))
+'''
+
+
+def test_escalate_tier_retries_once_and_no_loop(samples, tmp_path, no_odl, monkeypatch):
+    import sys
+
+    fake = tmp_path / "fake_kit_esc.py"
+    fake.write_text(FAKE_MINERU_KIT_ESCALATE, encoding="utf-8")
+    monkeypatch.setattr(pl, "mineru_kit_cmd", lambda opts: [sys.executable, str(fake)])
+    job = tmp_path / "j_esc"
+    assert run("run", samples["scan"], "-o", job, "--ocr-engine", "local",
+               "--mineru-tier", "basic", "--escalate-tier", "standard") == pl.EXIT_COMPLETE
+    calls = [json.loads(x) for x in fake.with_suffix(".calls").read_text(encoding="utf-8").splitlines()]
+    assert [c[c.index("--tier") + 1] for c in calls] == ["basic", "standard"]
+    st = json.loads((job / "state.json").read_text(encoding="utf-8"))["segments"]["s01_p1-4"]
+    assert st["escalated_from"] == "basic" and st["tier"] == "standard"
+    assert 1 in st["escalated_pages"]
+    assert "升档standard第1页完整内容" in (job / "result.md").read_text(encoding="utf-8")
+
+    # 再次 resume 不得重复升档
+    assert run("resume", job) == pl.EXIT_COMPLETE
+    calls_after = [json.loads(x) for x in fake.with_suffix(".calls").read_text(encoding="utf-8").splitlines()]
+    assert len(calls_after) == 2
+
+
+def test_escalate_tier_long_segment_writes_per_page_artifacts(samples, tmp_path, no_odl, monkeypatch):
+    import sys
+
+    fake = tmp_path / "fake_kit_esc_long.py"
+    fake.write_text(FAKE_MINERU_KIT_ESCALATE, encoding="utf-8")
+    monkeypatch.setattr(pl, "mineru_kit_cmd", lambda opts: [sys.executable, str(fake)])
+    monkeypatch.setattr(pl, "MAX_ESCALATE_SEG_PAGES", 1)
+    job = tmp_path / "j_esc_long"
+    assert run("run", samples["scan"], "-o", job, "--ocr-engine", "local",
+               "--mineru-tier", "basic", "--escalate-tier", "standard") == pl.EXIT_COMPLETE
+    st = json.loads((job / "state.json").read_text(encoding="utf-8"))["segments"]["s01_p1-4"]
+    assert st["escalated_from"] == "basic"
+    assert "1" in st["escalated_artifacts"]
+    art = st["escalated_artifacts"]["1"]
+    assert art["status"] == "done" and (job / art["markdown"]).exists()
+    assert "升档standard第1页完整内容" in (job / art["markdown"]).read_text(encoding="utf-8")

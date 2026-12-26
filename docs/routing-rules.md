@@ -9,7 +9,8 @@
 | 引擎类型 | 代表工具 | 核心优势 | 适用场景 | 风险与弱项 |
 |---|---|---|---|---|
 | **纯文本流式抽取** | OpenDataLoader PDF (fast) | 速度极快（秒级数百页）、读序符合中文条文阅读习惯、条文编号不丢失 | 具备清晰内嵌文本层的标准规范、技术规格说明书、论文 | 遇到纯扫描件静默输出 0 字节；嵌套列表层级易扁平化 |
-| **版面多模态解析** | MinerU 4.5 (`basic` / `standard`) / 云端 VLM | 强大的版面切分、表格还原、公式提取、扫描件高保真还原；`mineru-kit` 支持 `--ocr-mode ocr` 强制识别 | 清晰扫描规范默认本地 `basic`（实测比 `standard` 快 3–6×）；倾斜/拍照、盖章表格、密集公式或难页升档 `standard` | 不要用 `4.5 flash` 跑中文规范正文（易合并相邻条文）；宽幅图纸需传 `MINERU_LONG_PAGE_PAGINATION=off` 防误拆折页 |
+| **版面多模态解析** | MinerU 4.5 (`basic` / `standard`) / 云端 VLM | 强大的版面切分、表格还原、公式提取、扫描件高保真还原；`mineru-kit` 支持 `--ocr-mode ocr` 强制识别与 `--mineru-tier auto` / `--escalate-tier` 按需升档 | 清晰扫描规范默认本地 `basic`（实测比 `standard` 快 3–6×）；`auto` 对图纸/纯矢量页自动选 `standard`，难页/空页/块丢失页可设 `--escalate-tier standard` 自动升档重试一次 | 不要用 `4.5 flash` 跑中文规范正文（易合并相邻条文）；宽幅图纸需传 `MINERU_LONG_PAGE_PAGINATION=off` 防误拆折页 |
+| **原生多格式直通** | DocVortex (`mineru-kit --tier flash`) | 无需转 PDF，直接解析 Office / HTML / OFD / EPUB / CSV 等结构化文档 | `.docx`/`.doc`/`.pptx`/`.ppt`/`.xlsx`/`.xls`/`.odt`/`.ods`/`.odp`/`.rtf`/`.epub`/`.ofd`/`.html`/`.htm`/`.mhtml`/`.mht`/`.csv`/`.tsv` | 跳过 PDF 探测与 `--pages` 参数；需本机 `mineru-kit`（或 `--ocr-engine server`） |
 | **视觉模型兜底** | 多模态大模型 (Vision) | 能理解非标图纸、手写批注、复杂走线图与超复杂拓扑 | 局部解析失败页、关键图签核验、疑难图纸单独重试 | 成本高、单次调用上下文受限、无法大批量经济运行 |
 
 ---

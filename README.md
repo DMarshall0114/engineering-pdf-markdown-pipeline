@@ -70,6 +70,9 @@ python tools/pipeline.py status jobs/规范     # 只看结论
 - **扫描/图纸页段**默认 `--ocr-engine manual`：报告会写明把哪几页交给 MinerU 处理、结果存到 `inbox/<段ID>.md`，再 `resume`；
   `--ocr-engine cloud` 调用 `mineru_cloud.py`，白名单与强制 OCR 规则不变，被拒绝的段不会反复重试。
 - `--ocr-engine local`：本机 MinerU 4.5 优先调用无状态 **`mineru-kit parse --pages a-b --tier basic --ocr-mode <auto|ocr> --format zip`**（绝不加 `--remote`/`--remote-url`），含隐形 OCR 层或乱码页自动强制 `--ocr-mode ocr`，结果包解压后接入 `structured_content.json` / `middle_json.json` 块级台账并保留 `.webp` 等切图；宽幅图纸段自动设 `MINERU_LONG_PAGE_PAGINATION=off` 防误拆折页。找不到 `mineru-kit` 时退回 Doclib `mineru parse`（需先 `mineru server start`）。
+- **原生多格式输入**：`.docx` / `.doc` / `.pptx` / `.ppt` / `.xlsx` / `.xls` / `.odt` / `.ods` / `.odp` / `.rtf` / `.epub` / `.ofd` / `.html` / `.htm` / `.mhtml` / `.mht` / `.csv` / `.tsv` 跳过 PDF 探测，直通 DocVortex `flash`（`mineru-kit parse --tier flash --format zip`，不传 `--pages`；无本机 `mineru-kit` 且 `--ocr-engine server` 时走 V1 Tasks `flash`）。
+- **智能分档与按需升档**：`--mineru-tier auto` 按段类型选档（含 `drawing` / `vector_only` 页用 `standard`，其余用 `basic`）；`--escalate-tier standard|advanced` 对空页、缺失页、块丢失页或疑似沿用旧层（`layer_exact >= 0.97`）页自动升档重试一次（短段 ≤10 页直接替换段结果，长段仅单独升档异常页写入 `raw/<段ID>_escalated_p<N>/`）。
+- **复核页块级叠框**：`review.html` 除红框标记未识别大图（`.fig`）外，还会在左图按 `middle_json.json` 的 `extensions.mineru_source_transforms` 逆变换矩阵叠加丢失块（虚线黄框 `.blk-lost`）和印章块（紫框 `.blk-seal`）。
 - `--ocr-engine server`：连接自部署 MinerU 4.5 V1 Tasks 服务（`mineru-kit api-server` / `router`，可用 `--mineru-server-url` 指定），支持 `sha256sum` 缓存预检避免重复上传；回环地址及配置 `mineru_v1.allowed_servers` 中的内网 GPU 服务器直接放行，未登记外部地址默认拒绝。也可独立运行 `python tools/mineru_v1.py`。
 - `--clauses`（条文编号连续性）只适合规范类文档；指南、问答、报告里条文号多是引用，跳号是正常的，不要加。
 - **文本页大图**（`--figures`）：默认 `crop` 按外接框裁出原图，插在 `result.md` 对应页的位置；`local` 用本机 MinerU 4.5 `mineru-kit parse --ocr-mode ocr` 离线识别图中文字（不经云白名单）；`cloud` 再把裁图交 MinerU 云端识别图中文字（标注"区域识别，未经核对"），只处理图的区域，不重识别整页。原文件不在白名单时 `cloud` 裁图同样不上传。

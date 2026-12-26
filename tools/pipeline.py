@@ -65,6 +65,15 @@ __version__ = "0.5.0.dev0"
 
 EXIT_COMPLETE, EXIT_ARGS, EXIT_PARTIAL, EXIT_FAILED, EXIT_REVIEW = 0, 1, 2, 3, 4
 FAST = "opendataloader-fast"
+NATIVE_FLASH = "mineru-native-flash"
+NATIVE_DOC_EXTS = frozenset({
+    ".docx", ".doc", ".pptx", ".ppt", ".xlsx", ".xls",
+    ".odt", ".ods", ".odp", ".rtf", ".epub", ".ofd",
+    ".html", ".htm", ".mhtml", ".mht", ".csv", ".tsv",
+})
+TIER_RANK = {"flash": 0, "basic": 1, "standard": 2, "advanced": 3}
+MAX_ESCALATE_PAGES = 10
+MAX_ESCALATE_SEG_PAGES = 10
 DONE, AWAITING, BLOCKED, FAILED, PENDING = "done", "awaiting_input", "blocked", "failed", "pending"
 # 只影响排版、不影响内容的 qa_check 提示，不单独触发 review_required
 COSMETIC_NOTES = {"全角数字，入库前建议统一为半角", "重复标点"}
@@ -270,6 +279,17 @@ def local_ocr_mode(job: Job, seg: dict) -> str:
     return "auto"
 
 
+def resolve_mineru_tier(job: Job, seg: dict, requested: str | None) -> str:
+    """解析 MinerU 解析档位：auto 时含图纸/纯矢量页用 standard，其余用 basic。"""
+    if requested == "auto":
+        if any(p["cls"] in ("drawing", "vector_only") for p in job.pages_in(seg)):
+            return "standard"
+        return "basic"
+    if requested in TIER_RANK:
+        return requested
+    return "basic"
+
+
 def _ingest_mineru_zip(
     job: Job,
     sid: str,
@@ -336,7 +356,7 @@ def _extract_local_kit(job: Job, sid: str, seg: dict, cmd: list[str]) -> dict:
     work.mkdir(parents=True, exist_ok=True)
     out_zip = work / f"{sid}.zip"
     extracted = work / "extracted"
-    tier = opts.get("mineru_tier") or "basic"
+    tier = resolve_mineru_tier(job, seg, opts.get("mineru_tier"))
     ocr_mode = local_ocr_mode(job, seg)
     wait = int(opts.get("mineru_wait") or 3600)
     argv = cmd + [
@@ -361,7 +381,16 @@ def _extract_local_kit(job: Job, sid: str, seg: dict, cmd: list[str]) -> dict:
     )
 
 
-def extract_server(job: Job, sid: str, seg: dict) -> dict:
+def extract_server(
+    job: Job,
+    sid: str,
+    seg: dict,
+    *,
+    tier_override: str | None = None,
+    page_range_override: str | None | bool = False,
+    ocr_mode_override: str | None = None,
+    engine_used_override: str | None = None,
+) -> dict:
     """自部署 MinerU 4.5 V1 Tasks API（本机或已授权团队内网 GPU 服务器）。"""
     import mineru_v1
     from _compat import load_config
@@ -374,8 +403,11 @@ def extract_server(job: Job, sid: str, seg: dict) -> dict:
     ok, reason = mineru_v1.check_server_allowed(api_url, src, user_cfg)
     if not ok:
         return {"status": BLOCKED, "error": reason}
-    tier = opts.get("mineru_tier") or str(cfg.get("tier") or "basic")
-    ocr_mode = local_ocr_mode(job, seg)
+    tier = tier_override or resolve_mineru_tier(job, seg, opts.get("mineru_tier") or str(cfg.get("tier") or "basic"))
+    ocr_mode = ocr_mode_override or local_ocr_mode(job, seg)
+    page_range = f"{seg['start']}-{seg['end']}" if page_range_override is False else (
+        None if page_range_override is None else str(page_range_override)
+    )
     api_key, _ = mineru_v1.resolve_api_key(cfg)
     wait = float(opts.get("mineru_wait") or cfg["timeout"])
     work = job.dir / "raw" / sid
@@ -384,7 +416,7 @@ def extract_server(job: Job, sid: str, seg: dict) -> dict:
     extracted = work / "extracted"
     task_id, file_id, uploaded = mineru_v1.submit(
         src, api_url=api_url, tier=tier, ocr_mode=ocr_mode,
-        page_range=f"{seg['start']}-{seg['end']}", api_key=api_key,
+        page_range=page_range, api_key=api_key,
     )
     item = mineru_v1.poll(
         task_id, file_id, api_url=api_url, api_key=api_key,
@@ -395,10 +427,51 @@ def extract_server(job: Job, sid: str, seg: dict) -> dict:
     parse_info = item.get("parse") or {}
     return _ingest_mineru_zip(
         job, sid, seg, out_zip, extracted,
-        engine_used="mineru-server", local_backend="v1-tasks",
+        engine_used=engine_used_override or "mineru-server", local_backend="v1-tasks",
         tier=str(parse_info.get("tier") or tier), ocr_mode=ocr_mode,
         extra={"task_id": task_id, "file_id": file_id, "uploaded": uploaded, "api_url": api_url},
     )
+
+
+def extract_native(job: Job, sid: str, seg: dict) -> dict:
+    """原生多格式文档（Office / HTML / OFD / EPUB / CSV 等）直通 DocVortex flash。"""
+    from _compat import run_text
+
+    opts = job.manifest["options"]
+    kit = mineru_kit_cmd(opts)
+    if kit:
+        work = job.dir / "raw" / sid
+        work.mkdir(parents=True, exist_ok=True)
+        out_zip = work / f"{sid}.zip"
+        extracted = work / "extracted"
+        wait = int(opts.get("mineru_wait") or 3600)
+        argv = kit + [
+            "parse", job.manifest["source"]["path"],
+            "--tier", "flash",
+            "--format", "zip",
+            "-o", str(out_zip),
+        ]
+        assert "--pages" not in argv and "--remote" not in argv and "--remote-url" not in argv
+        code, log = run_text(argv, timeout=wait + 120)
+        (work / "mineru.log").write_text(" ".join(argv) + "\n\n" + log, encoding="utf-8")
+        if code != 0 or not out_zip.exists():
+            tail = " ".join(log.strip().splitlines()[-3:])[:300]
+            return {"status": FAILED, "error": f"mineru-kit parse 退出码 {code}：{tail}"}
+        return _ingest_mineru_zip(
+            job, sid, seg, out_zip, extracted,
+            engine_used=NATIVE_FLASH, local_backend="mineru-kit", tier="flash", ocr_mode="txt",
+        )
+    if opts.get("ocr_engine") == "server":
+        return extract_server(
+            job, sid, seg,
+            tier_override="flash", page_range_override=None,
+            ocr_mode_override="txt", engine_used_override=NATIVE_FLASH,
+        )
+    return {
+        "status": FAILED,
+        "error": "原生多格式文档需要本机 mineru-kit 命令（DocVortex flash）；"
+                 "未找到 mineru-kit，可用 --mineru-cmd 指定路径或使用 --ocr-engine server",
+    }
 
 
 def extract_local(job: Job, sid: str, seg: dict) -> dict:
@@ -419,8 +492,9 @@ def extract_local(job: Job, sid: str, seg: dict) -> dict:
     work.mkdir(parents=True, exist_ok=True)
     out = work / f"{sid}.md"
     wait = int(opts.get("mineru_wait") or 3600)
+    tier = resolve_mineru_tier(job, seg, opts.get("mineru_tier"))
     argv = cmd + ["parse", job.manifest["source"]["path"], "--pages", f"{seg['start']}-{seg['end']}",
-                  "--tier", opts.get("mineru_tier") or "basic", "--format", "markdown",
+                  "--tier", tier, "--format", "markdown",
                   "--wait", str(wait), "-o", str(out)]
     assert "--remote" not in argv
     # 刚 start/restart 的服务要先加载模型，期间报 "not ready"：等一会儿再试，不算失败
@@ -441,7 +515,7 @@ def extract_local(job: Job, sid: str, seg: dict) -> dict:
             hint = ""
         return {"status": FAILED, "error": f"mineru parse 退出码 {code}：{tail}{hint}"}
     text, marked = normalize_page_markers(out.read_text(encoding="utf-8"), seg["start"], seg["end"])
-    return {"status": DONE, "engine_used": "mineru-local", "text": text, "page_markers": marked}
+    return {"status": DONE, "engine_used": "mineru-local", "tier": tier, "text": text, "page_markers": marked}
 
 
 def extract_manual(job: Job, sid: str, seg: dict) -> dict:
@@ -456,6 +530,7 @@ def extract_manual(job: Job, sid: str, seg: dict) -> dict:
 ENGINES: dict[str, Callable[[Job, str, dict], dict]] = {"fast": extract_fast, "cloud": extract_cloud,
                                                         "local": extract_local,
                                                         "server": extract_server,
+                                                        "native": extract_native,
                                                         "manual": extract_manual}
 
 
@@ -527,11 +602,29 @@ class Job:
     def stage_plan(self, log: Callable[[str], None]) -> None:
         if self.state["stages"].get("plan", {}).get("status") == DONE:
             return
+        t0 = time.monotonic()
+        src = self.manifest["source"]["path"]
+        if Path(src).suffix.lower() in NATIVE_DOC_EXTS:
+            plan: dict[str, Any] = {
+                "document_type": "native_document",
+                "recommended_engine": NATIVE_FLASH,
+                "backend": "docvortex",
+                "total_pages": 1,
+                "page_classes": {"native": 1},
+                "pages": [{"page": 1, "cls": "native"}],
+                "segments": [{"start": 1, "end": 1, "engine": NATIVE_FLASH}],
+                "pipeline_segments": [{"id": "s01_doc", "start": 1, "end": 1, "engine": NATIVE_FLASH}],
+            }
+            self.plan = plan
+            write_json(self.dir / "plan.json", plan)
+            self.state["stages"]["plan"] = {"status": DONE, "seconds": round(time.monotonic() - t0, 2), "at": now()}
+            self.save_state()
+            log(f"探测：原生文档（{Path(src).suffix.lower()}），直通 {NATIVE_FLASH}")
+            return
         from classify import inspect_pdf
 
-        t0 = time.monotonic()
         try:
-            plan = inspect_pdf(self.manifest["source"]["path"], sample_pages=0,
+            plan = inspect_pdf(src, sample_pages=0,
                                backend=self.manifest["options"].get("backend"), include_pages=True)
         except Exception as e:  # noqa: BLE001 - 加密、损坏、无后端都在这里
             self.state["stages"]["plan"] = {"status": FAILED, "error": f"{type(e).__name__}: {e}", "at": now()}
@@ -563,7 +656,12 @@ class Job:
                 res = {"status": DONE, "engine_used": "manual",
                        "text": inbox.read_text(encoding="utf-8-sig"), "source": str(inbox)}
             else:
-                engine = "fast" if seg["engine"] == FAST else opts.get("ocr_engine") or "manual"
+                if seg["engine"] == NATIVE_FLASH:
+                    engine = "native"
+                elif seg["engine"] == FAST:
+                    engine = "fast"
+                else:
+                    engine = opts.get("ocr_engine") or "manual"
                 try:
                     res = ENGINES[engine](self, sid, seg)
                 except Exception as e:  # noqa: BLE001 - 单段出错不拖垮整个任务，记下原因，resume 时重试
@@ -842,9 +940,122 @@ class Job:
         status = "failed" if len(missing) == len(segs) else "partial" if missing else "complete"
         return self._finalize(report, status, log)
 
+    def stage_escalate(self, report: dict, log: Callable[[str], None]) -> bool:
+        """对空页/缺失页/块丢失/疑似沿用旧层页按需升档重试一次；返回 True 表示段结果已更新需重跑 finish。"""
+        opts = self.manifest["options"]
+        target = opts.get("escalate_tier") or "off"
+        if target not in ("standard", "advanced"):
+            return False
+        if opts.get("ocr_engine") not in ("local", "server"):
+            return False
+        ledger = getattr(self, "_ledger", None)
+        if not isinstance(ledger, dict):
+            return False
+
+        flagged_by_seg: dict[str, list[int]] = {}
+        for p in ledger.get("pages") or []:
+            sid = p.get("segment")
+            if not sid:
+                continue
+            is_flagged = (
+                bool(p.get("empty_in_result"))
+                or p.get("status") == "lost"
+                or any(b.get("status") == "lost" for b in p.get("blocks") or [])
+                or (p.get("cls") == "scan_ocr_layer" and (p.get("layer_exact") or 0.0) >= 0.97)
+            )
+            if is_flagged:
+                flagged_by_seg.setdefault(sid, []).append(int(p["page"]))
+
+        updated = False
+        for seg in self.plan.get("pipeline_segments", []):
+            sid = seg["id"]
+            st = self.state["segments"].get(sid, {})
+            if st.get("status") != DONE or st.get("engine_used") not in ("mineru-local", "mineru-server"):
+                continue
+            if st.get("escalated_from"):
+                continue
+            flagged = sorted(set(flagged_by_seg.get(sid) or []))
+            if not flagged:
+                continue
+            old_tier = st.get("tier") or resolve_mineru_tier(self, seg, opts.get("mineru_tier"))
+            if TIER_RANK.get(old_tier, 1) >= TIER_RANK[target]:
+                continue
+            engine_key = "server" if st.get("engine_used") == "mineru-server" else "local"
+            n_pages = seg["end"] - seg["start"] + 1
+            prev_tier = opts.get("mineru_tier")
+            t0 = time.monotonic()
+            try:
+                opts["mineru_tier"] = target
+                if n_pages <= MAX_ESCALATE_SEG_PAGES:
+                    log(f"  {sid} 触发升档重试：{old_tier} -> {target}（异常页 {flagged}）")
+                    res = ENGINES[engine_key](self, sid, seg)
+                    text = res.pop("text", None)
+                    if res.get("status") == DONE and (text or "").strip():
+                        out = self.dir / "segments" / f"{sid}.md"
+                        write_text(out, text if text.endswith("\n") else text + "\n")
+                        res.update({
+                            "engine": seg["engine"],
+                            "pages": [seg["start"], seg["end"]],
+                            "seconds": round(time.monotonic() - t0, 2),
+                            "at": now(),
+                            "attempts": st.get("attempts", 1) + 1,
+                            "tier": res.get("tier") or target,
+                            "escalated_from": old_tier,
+                            "escalated_pages": flagged,
+                        })
+                        self.state["segments"][sid] = res
+                        self.save_state()
+                        updated = True
+                    else:
+                        st["escalation_error"] = res.get("error") or "升档重试结果为空"
+                        st["escalated_from"] = old_tier
+                        st["escalated_pages"] = flagged
+                        self.save_state()
+                        log(f"  {sid} 升档重试未覆盖原结果：{st['escalation_error']}")
+                else:
+                    todo_pages = flagged[:MAX_ESCALATE_PAGES]
+                    log(f"  {sid} 页段较长（{n_pages} 页），仅对异常页升档 {old_tier} -> {target}：{todo_pages}")
+                    artifacts: dict[str, dict[str, Any]] = {}
+                    for pno in todo_pages:
+                        sub_sid = f"{sid}_escalated_p{pno}"
+                        p_seg = {"id": sub_sid, "start": pno, "end": pno, "engine": seg["engine"]}
+                        res = ENGINES[engine_key](self, sub_sid, p_seg)
+                        text = res.pop("text", None)
+                        art: dict[str, Any] = {
+                            "status": res.get("status"),
+                            "tier": res.get("tier") or target,
+                            "dir": f"raw/{sub_sid}",
+                        }
+                        if res.get("status") == DONE and (text or "").strip():
+                            md_out = self.dir / "raw" / sub_sid / "escalated.md"
+                            write_text(md_out, text if text.endswith("\n") else text + "\n")
+                            art["markdown"] = md_out.relative_to(self.dir).as_posix()
+                            for k in ("structured_content", "middle_json"):
+                                if res.get(k):
+                                    art[k] = res[k]
+                        elif res.get("error"):
+                            art["error"] = res["error"]
+                        artifacts[str(pno)] = art
+                    st["escalated_from"] = old_tier
+                    st["escalated_pages"] = todo_pages
+                    st["escalated_artifacts"] = artifacts
+                    self.save_state()
+            finally:
+                opts["mineru_tier"] = prev_tier
+        return updated
+
     def build_ledger(self, result_text: str, removed_lines: list[str]) -> dict:
-        from _pdfbackend import open_pdf
         from ledger import build_ledger
+
+        if self.plan.get("document_type") == "native_document":
+            ledger = build_ledger(plan=self.plan, segments=self.plan.get("pipeline_segments", []),
+                                  states=self.state["segments"], result_text=result_text,
+                                  page_text=lambda _no: "", removed_lines=removed_lines,
+                                  job_dir=self.dir, figures=self.state.get("figures", {}))
+            write_json(self.dir / "ledger.json", ledger)
+            return ledger
+
+        from _pdfbackend import open_pdf
 
         doc = None
         try:
@@ -903,7 +1114,10 @@ def execute(job: Job, log: Callable[[str], None], skip: frozenset[str] = frozens
     if job.state["stages"]["plan"]["status"] == DONE:
         job.stage_segments(log, skip)
         job.stage_figures(log)
-    return job.stage_finish(log)["exit_code"]
+    report = job.stage_finish(log)
+    if job.stage_escalate(report, log):
+        report = job.stage_finish(log)
+    return report["exit_code"]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -920,8 +1134,10 @@ def main(argv: list[str] | None = None) -> int:
                      help="文本页大图：crop 裁图保留（默认）；local 本地 MinerU 识别；cloud 云端识别；off 不处理")
     run.add_argument("--mineru-cmd", help="本地 MinerU 命令路径（优先 mineru-kit；默认在 PATH 中找）")
     run.add_argument("--mineru-server-url", help="自部署 MinerU 4.5 V1 Tasks 服务地址（--ocr-engine server）")
-    run.add_argument("--mineru-tier", default="basic", choices=["flash", "basic", "standard", "advanced"],
-                     help="本地 MinerU 解析档位（默认 basic）")
+    run.add_argument("--mineru-tier", default="basic", choices=["auto", "flash", "basic", "standard", "advanced"],
+                     help="本地 MinerU 解析档位（默认 basic；auto 时图纸/纯矢量页用 standard）")
+    run.add_argument("--escalate-tier", default="off", choices=["off", "standard", "advanced"],
+                     help="异常页（空/缺失/块丢失/疑似沿用旧层）自动升档重试目标档位（默认 off）")
     run.add_argument("--mineru-wait", type=int, default=3600, help="本地 MinerU 每段最长等待秒数（默认 3600）")
     run.add_argument("--config", help="mineru_cloud 的配置文件")
     run.add_argument("--backend", choices=["pymupdf", "pypdfium2"], help="强制 PDF 后端")
@@ -941,7 +1157,10 @@ def main(argv: list[str] | None = None) -> int:
     res.add_argument("--figures", choices=["crop", "local", "cloud", "off"], help="改变大图处理方式")
     res.add_argument("--mineru-cmd", help="本地 MinerU 命令路径")
     res.add_argument("--mineru-server-url", help="自部署 MinerU 4.5 V1 Tasks 服务地址")
-    res.add_argument("--mineru-tier", choices=["flash", "basic", "standard", "advanced"], help="本地 MinerU 解析档位")
+    res.add_argument("--mineru-tier", choices=["auto", "flash", "basic", "standard", "advanced"],
+                     help="本地 MinerU 解析档位")
+    res.add_argument("--escalate-tier", choices=["off", "standard", "advanced"],
+                     help="异常页自动升档重试目标档位")
     res.add_argument("--mineru-wait", type=int, help="本地 MinerU 每段最长等待秒数")
     res.add_argument("--retry-blocked", action="store_true", help="重试被白名单拒绝的页段（配置改过之后）")
     res.add_argument("--strict", action="store_true", default=None)
@@ -959,7 +1178,8 @@ def main(argv: list[str] | None = None) -> int:
             pdf = Path(args.pdf)
             job_dir = Path(args.job_dir) if args.job_dir else Path(f"{pdf.stem}.job")
             options = {k: getattr(args, k) for k in ("plan_only", "ocr_engine", "figures", "config", "backend",
-                                                     "mineru_cmd", "mineru_server_url", "mineru_tier", "mineru_wait",
+                                                     "mineru_cmd", "mineru_server_url", "mineru_tier",
+                                                     "escalate_tier", "mineru_wait",
                                                      "no_fallback",
                                                      "clean", "headings", "fix", "dict", "forbid", "clauses",
                                                      "no_frontmatter", "strict")}
@@ -990,7 +1210,7 @@ def main(argv: list[str] | None = None) -> int:
             opts["ocr_engine"], changed = args.ocr_engine, True
         if args.figures and args.figures != opts.get("figures"):
             opts["figures"], changed = args.figures, True
-        for key in ("mineru_cmd", "mineru_server_url", "mineru_tier", "mineru_wait"):
+        for key in ("mineru_cmd", "mineru_server_url", "mineru_tier", "escalate_tier", "mineru_wait"):
             if getattr(args, key) is not None and getattr(args, key) != opts.get(key):
                 opts[key], changed = getattr(args, key), True
         if args.strict is not None and args.strict != opts.get("strict"):
