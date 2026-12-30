@@ -61,7 +61,7 @@ from typing import Any
 
 from _compat import ensure_utf8_stdio
 
-__version__ = "0.5.0.dev0"
+__version__ = "0.6.0"
 
 EXIT_COMPLETE, EXIT_ARGS, EXIT_PARTIAL, EXIT_FAILED, EXIT_REVIEW = 0, 1, 2, 3, 4
 FAST = "opendataloader-fast"
