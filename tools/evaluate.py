@@ -48,6 +48,7 @@ from _compat import ensure_utf8_stdio
 # ------------------------------------------------------------------ 预处理
 _FM_RE = re.compile(r"\A---\n.*?\n---\n?", re.DOTALL)
 _COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_HTML_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9]*(?:\s+[^<>]*)?/?>")
 _PIPELINE_MARK_RE = re.compile(r"^> ⚠ .*尚未转换.*$", re.MULTILINE)
 _FULLWIDTH = str.maketrans("０１２３４５６７８９．％＋－～", "0123456789.%+-~")
 _INLINE_LATEX_RE = re.compile(r"(?<!\$)\$(?!\$)([^$\n]+?)(?<!\$)\$(?!\$)")
@@ -154,6 +155,7 @@ _UNIT_ALIAS = {"m2": "m²", "㎡": "m²", "mm2": "mm²", "m3": "m³", "㎥": "m�
 
 def quantities(text: str) -> Counter:
     """(比较符, 数值, 单位) 的多重集合。标准号、图号里的数字先抹掉，不重复计。条文编号 x.y.z 不计。"""
+    text = _HTML_TAG_RE.sub(" ", text)
     text = IDENT_RE.sub(" ", text)
     out: Counter = Counter()
     for m in NUMBER_RE.finditer(text):

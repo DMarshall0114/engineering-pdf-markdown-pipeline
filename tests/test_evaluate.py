@@ -211,3 +211,14 @@ def test_table_dash_placeholder_equals_empty_but_not_hanzi_yi():
     got_yi = "| 项 | 三级 | 四级 |\n|---|---|---|\n| 3层 | 1.00 | 一 |\n| 4层 | 1.25 |  |\n"
     r_yi = ev.evaluate(got_yi, ref)
     assert r_yi["critical_count"] == 1 and "3层[第3列]：（空） → 一" in r_yi["critical"][0]
+
+
+def test_html_table_cells_not_treated_as_gt_comparator():
+    q = ev.quantities("<table><tr><td>3层</td><td>200</td><td>>10m</td><td><5m</td></tr></table>")
+    assert q == {("", "3", "层"): 1, ("", "200", ""): 1, (">", "10", "m"): 1, ("<", "5", "m"): 1}
+    ref = "| 耐火等级 | 最多层数 | 面积 |\n| --- | --- | --- |\n| 一、二级 | 3层 | 200 |\n"
+    got = "<table><tr><th>耐火等级</th><th>最多层数</th><th>面积</th></tr>" \
+          "<tr><td>一、二级</td><td>3层</td><td>200</td></tr></table>"
+    r = ev.evaluate(got, ref)
+    assert r["critical_count"] == 0
+    assert r["numbers"]["recall"] == 1.0
