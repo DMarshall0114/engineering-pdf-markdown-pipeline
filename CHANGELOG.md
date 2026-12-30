@@ -2,6 +2,7 @@
 
 ## Unreleased（合并后）
 
+- **evaluate.py**：`quantities()` 提取数字与比较符前先剥离 HTML 标签，修复 `<td>3层</td>` / `<td>200</td>` 中的 `>` 被误识别为比较符 `>3层` / `>200` 的问题（保留正文真实 `<`/`>` 比较符）。
 - **原生多格式输入、智能分档/升档与复核页块级叠框**：
   - `pipeline.py` 支持 `.docx`/`.doc`/`.pptx`/`.ppt`/`.xlsx`/`.xls`/`.odt`/`.ods`/`.odp`/`.rtf`/`.epub`/`.ofd`/`.html`/`.htm`/`.mhtml`/`.mht`/`.csv`/`.tsv` 直接进入 DocVortex `flash`（`mineru-kit parse --tier flash --format zip`，不传 `--pages`，跳过 `classify` 与 `open_pdf`；无 `mineru-kit` 且 `--ocr-engine server` 时走 V1 Tasks）。
   - `pipeline.py` `--mineru-tier` 新增 `auto`（含 `drawing` / `vector_only` 页选 `standard`，其余选 `basic`）；新增 `--escalate-tier off|standard|advanced`（`run` 与 `resume` 均支持），对空页、缺失页、块丢失页及疑似沿用旧层页按需升档重试一次（≤10 页短段替换段结果，长段仅对异常页单页升档写入 `raw/<段ID>_escalated_p<N>/`）。
